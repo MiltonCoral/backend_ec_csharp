@@ -1,0 +1,21 @@
+# Ignorar archivos y carpetas de Python
+__pycache__/
+*.pyc
+
+# Ignorar el entorno virtual
+erp_env/  # Cambia esto si tu entorno virtual se llama diferente
+
+# Ignorar la base de datos local (SQLite)
+db.sqlite3
+
+# Ignorar archivos de configuración sensibles (ej. claves secretas)
+core/settings_local.py
+*.env
+
+# Ignorar archivos generados por el OS
+.DS_Store
+Thumbs.db
+
+# Ignorar archivos de media y logs
+/media
+/logs

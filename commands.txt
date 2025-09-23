@@ -1,0 +1,2 @@
+docker run --name erp-postgres-db -e POSTGRES_USER=erp_user -e POSTGRES_PASSWORD=erp_pass -e POSTGRES_DB=erp_db -p 5432:5432 -d postgres:latest
+
