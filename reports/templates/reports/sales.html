@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="es">
+<head><meta charset="UTF-8"><title>Reporte de Ventas</title>
+<style>body{font-family:Arial,sans-serif;font-size:12px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 8px}th{background:#f0f0f0}</style>
+</head>
+<body>
+<h2>Reporte de Ventas</h2>
+{% if date_from %}<p>Período: {{ date_from }} al {{ date_to }}</p>{% endif %}
+<table style="margin-bottom:16px">
+  <tr><th>Métrica</th><th>Valor</th></tr>
+  <tr><td>Total Facturas</td><td>{{ total_invoices }}</td></tr>
+  <tr><td>Subtotal IVA 15%</td><td>{{ total_subtotal_standard }}</td></tr>
+  <tr><td>Subtotal IVA 0%</td><td>{{ total_subtotal_zero }}</td></tr>
+  <tr><td>Subtotal Exento</td><td>{{ total_subtotal_exempt }}</td></tr>
+  <tr><td>Descuentos</td><td>{{ total_discounts }}</td></tr>
+  <tr><td>IVA Recaudado</td><td>{{ total_tax_collected }}</td></tr>
+  <tr><td>Ingresos Totales</td><td>{{ total_revenue }}</td></tr>
+</table>
+<table>
+  <tr><th>Número</th><th>Fecha</th><th>Cliente</th><th>Estado</th><th>Total</th></tr>
+  {% for inv in invoices %}
+  <tr><td>{{ inv.invoice_number }}</td><td>{{ inv.date }}</td><td>{{ inv.client_name }}</td><td>{{ inv.status }}</td><td>{{ inv.total_amount }}</td></tr>
+  {% endfor %}
+</table>
+</body></html>

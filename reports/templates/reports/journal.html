@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="es">
+<head><meta charset="UTF-8"><title>Diario Contable</title>
+<style>body{font-family:Arial,sans-serif;font-size:12px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 8px}th{background:#f0f0f0}h2{margin-bottom:4px}</style>
+</head>
+<body>
+<h2>Diario Contable</h2>
+{% if date_from %}<p>Desde: {{ date_from }} Hasta: {{ date_to }}</p>{% endif %}
+{% for entry in entries %}
+<table style="margin-bottom:12px">
+  <tr><th colspan="4">{{ entry.date }} — {{ entry.description }}{% if entry.invoice_number %} ({{ entry.invoice_number }}){% endif %}</th></tr>
+  <tr><th>Código</th><th>Cuenta</th><th>Débito</th><th>Crédito</th></tr>
+  {% for line in entry.lines %}
+  <tr><td>{{ line.account_code }}</td><td>{{ line.account_name }}</td><td>{{ line.debit }}</td><td>{{ line.credit }}</td></tr>
+  {% endfor %}
+</table>
+{% endfor %}
+</body></html>

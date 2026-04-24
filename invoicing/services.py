@@ -1,82 +1,189 @@
-# invoicing/services.py
+from decimal import Decimal
+
+from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
+
+from accounting.models import Account, JournalEntry, JournalEntryLine
+from core.models import Company
 from inventory.models import InventoryMovement
-from accounting.models import JournalEntry, JournalEntryLine, Account
-from .models import Invoice, InvoiceLine
+from .models import Invoice
+from .utils import calculate_invoice_totals
+
+
+class InvoicePostingError(Exception):
+    pass
+
 
 @transaction.atomic
-def post_invoice_transaction(invoice_id):
-    """
-    Automates the inventory and accounting updates for a new invoice.
-    """
-    try:
-        invoice = Invoice.objects.get(id=invoice_id)
-        
-        # Prevent double-posting
-        if invoice.is_paid:
-            return
+def post_invoice_transaction(invoice_id, user=None):
+    invoice = Invoice.objects.select_related('company', 'client').get(id=invoice_id)
 
-        # 1. Update Inventory and calculate Cost of Goods Sold (COGS)
-        cogs_amount = 0
-        for line in invoice.invoiceline_set.all():
-            # Create a stock 'OUT' movement for each product
+    if invoice.status != 'draft':
+        raise InvoicePostingError(
+            f"Cannot post invoice {invoice_id}: status is '{invoice.status}', expected 'draft'."
+        )
+
+    lines = list(invoice.invoiceline_set.select_related('product').all())
+
+    # Stock guard: validate all physical products before any write
+    for line in lines:
+        if line.product.product_type == 'product':
+            if line.product.stock_quantity < line.quantity:
+                raise InvoicePostingError(
+                    f"Insufficient stock for '{line.product.name}': "
+                    f"available {line.product.stock_quantity}, requested {line.quantity}."
+                )
+
+    # Atomic sequential counter — lock the company row
+    company = Company.objects.select_for_update().get(pk=invoice.company_id)
+    company.last_invoice_sequential += 1
+    company.save(update_fields=['last_invoice_sequential'])
+
+    # Snapshot cost at time of sale (price is already locked from draft creation)
+    for line in lines:
+        line.cost_at_time_of_sale = line.product.cost
+        line.save(update_fields=['cost_at_time_of_sale'])
+
+    # Recalculate totals from stored line data
+    totals = calculate_invoice_totals(lines, invoice.discount_rate, company.tax_rate)
+
+    # Issue the invoice
+    invoice.sequential = company.last_invoice_sequential
+    invoice.subtotal = totals['subtotal']
+    invoice.subtotal_standard = totals['subtotal_standard']
+    invoice.subtotal_zero = totals['subtotal_zero']
+    invoice.subtotal_exempt = totals['subtotal_exempt']
+    invoice.discount_amount = totals['discount_amount']
+    invoice.tax_amount = totals['tax_amount']
+    invoice.total_amount = totals['total_amount']
+    invoice.status = 'issued'
+    invoice.issued_at = timezone.now()
+    invoice.save(update_fields=[
+        'sequential', 'subtotal', 'subtotal_standard', 'subtotal_zero', 'subtotal_exempt',
+        'discount_amount', 'tax_amount', 'total_amount', 'status', 'issued_at',
+    ])
+
+    # Inventory movements and stock decrement (physical products only)
+    for line in lines:
+        if line.product.product_type == 'product':
             InventoryMovement.objects.create(
                 product=line.product,
-                movement_type='OUT',
-                quantity=line.quantity,
-                notes=f"Sale from Invoice #{invoice.id}"
+                invoice=invoice,
+                movement_type='sale',
+                quantity_delta=-line.quantity,
+                note=f"Sale: {invoice.invoice_number}",
             )
-            # Reduce the product's current stock
-            line.product.current_stock -= line.quantity
-            line.product.save()
+            line.product.stock_quantity -= line.quantity
+            line.product.save(update_fields=['stock_quantity'])
 
-            # Calculate COGS for each line
-            cogs_amount += line.quantity * line.product.cost
+    # Journal entry: AR debit, Revenue credit, IVA Payable credit
+    ar_account = Account.objects.get(code='1.1.2', company=company)
+    revenue_account = Account.objects.get(code='4.1.1', company=company)
+    iva_account = Account.objects.get(code='2.1.3', company=company)
 
-        # 2. Create the Journal Entry
-        # Fetch the necessary accounts (assuming you've created them with codes in your dummy data)
-        sales_revenue_account = Account.objects.get(code='401')
-        ar_account = Account.objects.get(code='102') # Accounts Receivable
-        cogs_account = Account.objects.get(code='501')
-        inventory_account = Account.objects.get(code='103') # Inventory Asset
+    journal_entry = JournalEntry.objects.create(
+        company=company,
+        invoice=invoice,
+        date=invoice.date,
+        description=f"Sale: {invoice.invoice_number}",
+        is_posted=True,
+    )
+    JournalEntryLine.objects.create(
+        journal_entry=journal_entry, account=ar_account, debit=invoice.total_amount,
+    )
+    JournalEntryLine.objects.create(
+        journal_entry=journal_entry, account=revenue_account, credit=invoice.subtotal,
+    )
+    JournalEntryLine.objects.create(
+        journal_entry=journal_entry, account=iva_account, credit=invoice.tax_amount,
+    )
 
-        # Create the main journal entry
-        journal_entry = JournalEntry.objects.create(
-            date=invoice.date,
-            description=f"Sales transaction for Invoice #{invoice.id}"
+    if user is not None:
+        from core.audit import log_action
+        log_action(user, 'invoice.issued', invoice)
+
+    return invoice
+
+
+@transaction.atomic
+def pay_invoice(invoice, user=None):
+    if invoice.status != 'issued':
+        raise InvoicePostingError(
+            f"Cannot mark as paid: status is '{invoice.status}'."
         )
+    invoice.status = 'paid'
+    invoice.paid_at = timezone.now()
+    invoice.save(update_fields=['status', 'paid_at'])
+    if user is not None:
+        from core.audit import log_action
+        log_action(user, 'invoice.paid', invoice)
+    return invoice
 
-        # Create the journal entry lines (debits and credits)
-        # Debit Accounts Receivable (total sale amount)
-        JournalEntryLine.objects.create(
-            journal_entry=journal_entry,
-            account=ar_account,
-            debit=invoice.total_amount
-        )
-        # Credit Sales Revenue (total sale amount)
-        JournalEntryLine.objects.create(
-            journal_entry=journal_entry,
-            account=sales_revenue_account,
-            credit=invoice.total_amount
-        )
-        # Debit COGS (cost of goods sold amount)
-        JournalEntryLine.objects.create(
-            journal_entry=journal_entry,
-            account=cogs_account,
-            debit=cogs_amount
-        )
-        # Credit Inventory (cost of goods sold amount)
-        JournalEntryLine.objects.create(
-            journal_entry=journal_entry,
-            account=inventory_account,
-            credit=cogs_amount
-        )
 
-        # 3. Mark the invoice as paid (or posted)
-        invoice.is_paid = True
-        invoice.save()
+def cancel_invoice(invoice, user=None):
+    with transaction.atomic():
+        if invoice.status == 'cancelled':
+            raise InvoicePostingError("Invoice is already cancelled.")
+        if invoice.status in ('issued', 'paid'):
+            # Reverse inventory movements
+            for movement in invoice.inventory_movements.select_related('product').all():
+                reversal_qty = -movement.quantity_delta
+                InventoryMovement.objects.create(
+                    product=movement.product,
+                    invoice=invoice,
+                    movement_type='reversal',
+                    quantity_delta=reversal_qty,
+                    note=f"Reversal: {invoice.invoice_number}",
+                )
+                movement.product.stock_quantity += reversal_qty
+                movement.product.save(update_fields=['stock_quantity'])
 
-    except Exception as e:
-        # If any part of the transaction fails, all changes are rolled back
-        print(f"Error posting invoice: {e}")
-        raise
+            # Reversal journal entry: mirrors and zeroes the issuance entry
+            company = invoice.company
+            try:
+                ar_account = Account.objects.get(code='1.1.2', company=company)
+            except Account.DoesNotExist:
+                raise ValidationError({'account': "Required account '1.1.2' not found."})
+            try:
+                revenue_account = Account.objects.get(code='4.1.1', company=company)
+            except Account.DoesNotExist:
+                raise ValidationError({'account': "Required account '4.1.1' not found."})
+            try:
+                iva_account = Account.objects.get(code='2.1.3', company=company)
+            except Account.DoesNotExist:
+                raise ValidationError({'account': "Required account '2.1.3' not found."})
+
+            revenue_debit = invoice.subtotal - invoice.discount_amount
+            total_debits = revenue_debit + invoice.tax_amount
+            if total_debits != invoice.total_amount:
+                raise ValidationError(
+                    f"Reversal journal entry does not balance: "
+                    f"debits={total_debits}, credits={invoice.total_amount}."
+                )
+
+            reversal_entry = JournalEntry.objects.create(
+                company=company,
+                invoice=invoice,
+                date=timezone.localdate(),
+                description=f"Reversal — Invoice {invoice.invoice_number} cancelled.",
+                is_posted=True,
+            )
+            JournalEntryLine.objects.create(
+                journal_entry=reversal_entry, account=revenue_account, debit=revenue_debit,
+            )
+            JournalEntryLine.objects.create(
+                journal_entry=reversal_entry, account=iva_account, debit=invoice.tax_amount,
+            )
+            JournalEntryLine.objects.create(
+                journal_entry=reversal_entry, account=ar_account, credit=invoice.total_amount,
+            )
+
+        invoice.status = 'cancelled'
+        invoice.save(update_fields=['status'])
+
+    # Audit log runs outside the transaction
+    if user is not None:
+        from core.audit import log_action
+        log_action(user, 'invoice.cancelled', invoice)
+    return invoice
