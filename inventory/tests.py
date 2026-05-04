@@ -10,7 +10,7 @@ from invoicing.models import Invoice, InvoiceLine
 from suppliers.models import Supplier
 from users.models import CustomUser
 
-from .models import Product
+from .models import Product, Warehouse
 
 
 def make_company(ruc, name='Test Co'):
@@ -270,3 +270,71 @@ class SupplierProductTests(TestCase):
 
         res = auth_client(user_b).get(f'/api/suppliers/{self.supplier.id}/')
         self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+
+
+# ── Warehouse tests ───────────────────────────────────────────────────────────
+
+class WarehouseTests(TestCase):
+    def setUp(self):
+        self.co1 = make_company('1700000000001', 'Co1')
+        self.co2 = make_company('1800000000000', 'Co2')
+        self.u1 = make_user(self.co1, 'wh_u1')
+        self.u2 = make_user(self.co2, 'wh_u2')
+        self.c1 = auth_client(self.u1)
+        self.c2 = auth_client(self.u2)
+
+    def test_warehouse_list_scoped_to_company(self):
+        w1 = Warehouse.objects.create(company=self.co1, name='Co1 Main', address='Addr1')
+        w2 = Warehouse.objects.create(company=self.co2, name='Co2 Main', address='Addr2')
+
+        res = self.c1.get('/api/warehouses/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = [w['id'] for w in res.data['results']]
+        self.assertIn(w1.id, ids)
+        self.assertNotIn(w2.id, ids)
+
+    def test_create_warehouse_assigns_company(self):
+        res = self.c1.post('/api/warehouses/', {'name': 'Main', 'address': ''}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        warehouse = Warehouse.objects.get(pk=res.data['id'])
+        self.assertEqual(warehouse.company, self.co1)
+
+    def test_create_warehouse_does_not_accept_company_in_body(self):
+        res = self.c1.post(
+            '/api/warehouses/',
+            {'name': 'Alt', 'address': '', 'company': self.co2.pk},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        warehouse = Warehouse.objects.get(pk=res.data['id'])
+        self.assertEqual(warehouse.company, self.co1)
+
+    def test_retrieve_cross_company_warehouse_returns_404(self):
+        w1 = Warehouse.objects.create(company=self.co1, name='W1', address='')
+        res = self.c2.get(f'/api/warehouses/{w1.pk}/')
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_cannot_assign_product_to_other_company_warehouse(self):
+        w2 = Warehouse.objects.create(company=self.co2, name='W2', address='')
+        p1 = Product.objects.create(
+            company=self.co1, name='Widget', cost=Decimal('5.00'), price=Decimal('10.00'),
+        )
+        res = self.c1.patch(f'/api/products/{p1.pk}/', {'warehouse': w2.pk}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_warehouse_name_unique_per_company_not_globally(self):
+        res1 = self.c1.post('/api/warehouses/', {'name': 'Main', 'address': ''}, format='json')
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+
+        res2 = self.c2.post('/api/warehouses/', {'name': 'Main', 'address': ''}, format='json')
+        self.assertEqual(res2.status_code, status.HTTP_201_CREATED)
+
+    def test_delete_warehouse_sets_product_warehouse_to_null(self):
+        w1 = Warehouse.objects.create(company=self.co1, name='W1', address='')
+        p1 = Product.objects.create(
+            company=self.co1, name='Linked', cost=Decimal('5.00'), price=Decimal('10.00'),
+            warehouse=w1,
+        )
+        w1.delete()
+        p1.refresh_from_db()
+        self.assertIsNone(p1.warehouse)

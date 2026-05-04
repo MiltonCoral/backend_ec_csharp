@@ -3,8 +3,21 @@ from django.db.models import Q
 
 
 class Warehouse(models.Model):
-    name = models.CharField(max_length=255, unique=True)
+    company = models.ForeignKey(
+        "core.Company",
+        on_delete=models.CASCADE,
+        related_name="warehouses",
+    )
+    name = models.CharField(max_length=255)
     address = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "name"],
+                name="unique_warehouse_name_per_company",
+            )
+        ]
 
     def __str__(self):
         return self.name
@@ -41,7 +54,7 @@ class Product(models.Model):
     )
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
-    warehouse = models.ForeignKey(Warehouse, on_delete=models.CASCADE, null=True, blank=True)
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.SET_NULL, null=True, blank=True)
 
     class Meta:
         constraints = [

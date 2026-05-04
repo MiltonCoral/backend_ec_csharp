@@ -12,7 +12,7 @@ from core.schema_permissions import IsStaffOrDebug
 
 from clients.views import ClientViewSet
 from dashboard.views import DashboardView
-from inventory.views import ProductViewSet
+from inventory.views import ProductViewSet, WarehouseViewSet
 from invoicing.views import InvoiceViewSet
 from suppliers.views import SupplierViewSet
 from reports.views import (
@@ -38,6 +38,7 @@ from users.views import (
 
 router = DefaultRouter()
 router.register('products', ProductViewSet, basename='product')
+router.register('warehouses', WarehouseViewSet, basename='warehouse')
 router.register('clients', ClientViewSet, basename='client')
 router.register('invoices', InvoiceViewSet, basename='invoice')
 router.register('suppliers', SupplierViewSet, basename='supplier')

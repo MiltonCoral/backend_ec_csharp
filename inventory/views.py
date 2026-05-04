@@ -14,8 +14,14 @@ from .importers import (
     CSV_TEMPLATE_EXAMPLE, CSV_TEMPLATE_HEADERS,
     _parse_csv, _parse_xlsx, validate_and_parse_rows,
 )
-from .models import Product
-from .serializers import ProductSerializer
+from .models import Product, Warehouse
+from .serializers import ProductSerializer, WarehouseSerializer
+
+
+class WarehouseViewSet(CompanyModelViewSet):
+    queryset = Warehouse.objects.all()
+    serializer_class = WarehouseSerializer
+    permission_classes = [IsAuthenticatedCompanyUser]
 
 
 class ProductViewSet(CompanyModelViewSet):
