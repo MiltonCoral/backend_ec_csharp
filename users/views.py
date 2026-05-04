@@ -1,5 +1,7 @@
 import logging
 
+import requests
+
 from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
 from django.core import signing
@@ -10,6 +12,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
@@ -35,13 +38,15 @@ logger = logging.getLogger(__name__)
 # ── JWT cookie helpers ────────────────────────────────────────────────────────
 
 def _set_refresh_cookie(response, refresh_token_str):
+    secure = getattr(settings, 'COOKIE_SECURE', False)
     response.set_cookie(
         key='refresh_token',
         value=refresh_token_str,
         httponly=True,
-        secure=getattr(settings, 'COOKIE_SECURE', False),
-        samesite='Lax',
+        secure=secure,
+        samesite='None' if secure else 'Lax',
         max_age=7 * 24 * 60 * 60,
+        domain=getattr(settings, 'COOKIE_DOMAIN', None),
     )
 
 
@@ -95,8 +100,11 @@ class CookieTokenRefreshView(TokenRefreshView):
         serializer = self.get_serializer(data=data)
         try:
             serializer.is_valid(raise_exception=True)
-        except Exception:
-            raise
+        except TokenError as e:
+            raise InvalidToken(e.args[0]) from e
+        except Exception as e:
+            # Catches DoesNotExist when DB was wiped but browser still holds a valid-signature token
+            raise InvalidToken('Token is invalid or expired') from e
 
         response_data = dict(serializer.validated_data)
         new_refresh = response_data.pop('refresh', None)
@@ -171,6 +179,71 @@ class RegisterView(APIView):
             },
         }, status=status.HTTP_201_CREATED)
         _set_refresh_cookie(response, str(refresh))
+        return response
+
+
+# ── Logout ───────────────────────────────────────────────────────────────────
+
+class LogoutView(APIView):
+    """
+    POST /api/auth/logout/
+
+    Blacklists the refresh token stored in the httpOnly cookie and clears
+    the cookie from the browser. Returns HTTP 200 in all cases — no cookie
+    or an already-blacklisted token are both treated as successful logouts
+    (idempotent operation).
+
+    AllowAny + no authentication_classes: the user's access token may have
+    already expired when they call logout, so we must not require auth.
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        refresh_token_value = request.COOKIES.get('refresh_token')
+
+        # M4 fix: authentication_classes = [] means request.user is always
+        # AnonymousUser here. We must extract the user identity from the token
+        # payload BEFORE blacklisting so that the audit log is not dead code.
+        logged_out_user = None
+
+        if refresh_token_value:
+            try:
+                token = RefreshToken(refresh_token_value)
+                # Extract user_id from payload before blacklisting so we can
+                # write the audit log entry after the token is invalidated.
+                user_id = token.payload.get('user_id')
+                token.blacklist()
+                if user_id:
+                    try:
+                        from django.contrib.auth import get_user_model
+                        User = get_user_model()
+                        logged_out_user = User.objects.get(pk=user_id)
+                    except Exception:
+                        pass
+            except TokenError:
+                # Token is already invalid, expired, or blacklisted — treat as
+                # a successful logout; do not expose token state to the caller.
+                pass
+
+        response = Response({'message': 'Logged out successfully.'}, status=status.HTTP_200_OK)
+
+        # Clear the cookie using the same domain/path/samesite settings as
+        # _set_refresh_cookie so the browser actually removes it.
+        # M2 fix: explicit path='/' ensures the delete matches the cookie's
+        # path regardless of the request URL prefix.
+        secure = getattr(settings, 'COOKIE_SECURE', False)
+        response.delete_cookie(
+            key='refresh_token',
+            path='/',
+            samesite='None' if secure else 'Lax',
+            domain=getattr(settings, 'COOKIE_DOMAIN', None),
+        )
+
+        if logged_out_user is not None:
+            from core.audit import log_action
+            log_action(logged_out_user, 'user.logout', logged_out_user)
+
         return response
 
 
@@ -446,3 +519,53 @@ class CompanyProfileView(APIView):
         log_action(request.user, 'company.updated', company)
 
         return Response(CompanySerializer(company).data)
+
+
+# ── SRI taxpayer lookup proxy ─────────────────────────────────────────────────
+
+class LookupSriView(APIView):
+    permission_classes = [AllowAny]
+
+    _SRI_URL = (
+        'https://srienlinea.sri.gob.ec/sri-catastro-sujeto-servicio-internet'
+        '/rest/ConsolidadoContribuyente/obtenerPorNumerosRuc'
+    )
+
+    def get(self, request):
+        ruc = request.query_params.get('ruc', '').strip()
+        if not ruc:
+            return Response(
+                {'error': 'ruc parameter is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            sri_response = requests.get(
+                f'{self._SRI_URL}?&ruc={ruc}',
+                timeout=5,
+            )
+            sri_response.raise_for_status()
+            data = sri_response.json()
+        except requests.exceptions.RequestException as exc:
+            logger.warning('SRI lookup failed for RUC %s: %s', ruc, exc)
+            return Response({'found': False})
+
+        if not data or not isinstance(data, list):
+            return Response({'found': False})
+
+        entry = data[0]
+        contribuyente = entry.get('contribuyente') or {}
+        establecimientos = entry.get('establecimientos') or []
+        primer_establecimiento = establecimientos[0] if establecimientos else {}
+
+        telefonos = primer_establecimiento.get('telefonos') or []
+        telefono = telefonos[0].get('numero') if telefonos else None
+
+        return Response({
+            'found': True,
+            'razon_social': contribuyente.get('razonSocial') or '',
+            'nombre_comercial': contribuyente.get('nombreComercial'),
+            'direccion': primer_establecimiento.get('direccionCompleta') or '',
+            'telefono': telefono,
+            'estado': contribuyente.get('estadoContribuyente') or '',
+        })

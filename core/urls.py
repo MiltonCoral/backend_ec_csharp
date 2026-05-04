@@ -26,6 +26,8 @@ from users.views import (
     CompanyProfileView,
     CookieTokenObtainPairView,
     CookieTokenRefreshView,
+    LogoutView,
+    LookupSriView,
     RegisterView,
     TeamDeactivateView,
     TeamInviteView,
@@ -106,11 +108,27 @@ class InternalChangePlanView(APIView):
 
 
 class InternalResetPasswordView(APIView):
+    # H2 fix: This endpoint previously returned a signed password-reset token
+    # directly in the response body, allowing any staff session holder to
+    # generate a token that takes over any user account.
+    #
+    # Dev-only: returns token directly so admins can test password-reset flow
+    # without a working SMTP server. Disabled in production — Task 06 will
+    # implement the real email-delivery flow.
     def post(self, request, pk):
         from django.core import signing
         from django.conf import settings
         from users.models import CustomUser
         from rest_framework import status
+
+        if not settings.DEBUG:
+            # Production: never expose the reset token in the response body.
+            # Task 06 will deliver the token via email instead.
+            return Response(
+                {'detail': 'If that account exists, a reset email has been sent.'},
+                status=status.HTTP_200_OK,
+            )
+
         try:
             user = CustomUser.objects.get(pk=pk)
         except CustomUser.DoesNotExist:
@@ -152,7 +170,9 @@ urlpatterns = [
     path('api/token/', CookieTokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('api/token/refresh/', CookieTokenRefreshView.as_view(), name='token_refresh'),
     path('api/auth/register/', RegisterView.as_view(), name='register'),
+    path('api/auth/logout/', LogoutView.as_view(), name='logout'),
     path('api/auth/validate-ruc/', ValidateRucView.as_view(), name='validate_ruc'),
+    path('api/auth/lookup-sri/', LookupSriView.as_view(), name='lookup_sri'),
     path('api/auth/accept-invite/', AcceptInviteView.as_view(), name='accept_invite'),
 
     # Team

@@ -5,6 +5,7 @@ from django.core import signing
 from django.test import TestCase
 from rest_framework import status
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from core.models import Company
 from .models import CustomUser
@@ -258,3 +259,249 @@ class AuthThrottleTests(TestCase):
                 'password': 'wrongpassword',
             }, format='json')
             self.assertEqual(res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+
+# ── T01: Logout endpoint ──────────────────────────────────────────────────────
+
+class LogoutViewTests(TestCase):
+    """
+    Tests for POST /api/auth/logout/
+
+    The logout endpoint must be idempotent: no cookie, already-blacklisted
+    token, or garbage token value must all return HTTP 200. Only a valid
+    outstanding refresh token results in a blacklist entry.
+    """
+
+    def setUp(self):
+        self.company = make_company()
+        self.user = make_admin(self.company)
+        self.client = APIClient()
+
+    def _get_refresh_token(self):
+        """Return a valid RefreshToken for self.user."""
+        return RefreshToken.for_user(self.user)
+
+    def _client_with_cookie(self, refresh_token_str):
+        """Return an APIClient with the refresh cookie pre-set."""
+        client = APIClient()
+        client.cookies['refresh_token'] = refresh_token_str
+        return client
+
+    # ── 1. Valid cookie → 200 ────────────────────────────────────────────────
+
+    def test_logout_with_valid_cookie_returns_200(self):
+        refresh = self._get_refresh_token()
+        client = self._client_with_cookie(str(refresh))
+        res = client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    # ── 2. Cookie cleared in response ────────────────────────────────────────
+
+    def test_logout_clears_refresh_cookie(self):
+        """
+        After logout the Set-Cookie header must expire / clear the cookie.
+        DRF's delete_cookie() sets max_age=0 and expires to a past date,
+        which tells the browser to delete it.
+        """
+        refresh = self._get_refresh_token()
+        client = self._client_with_cookie(str(refresh))
+        res = client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        # The cookie must appear in the response with an expiry that removes it.
+        # Django's delete_cookie sets the cookie value to '' and max_age=0.
+        cookie = res.cookies.get('refresh_token')
+        self.assertIsNotNone(cookie, 'refresh_token cookie missing from response')
+        # max_age=0 or a past expires date signals deletion to the browser.
+        self.assertEqual(cookie['max-age'], 0)
+
+    # ── 3. Refresh after logout returns 401 ──────────────────────────────────
+
+    def test_refresh_after_logout_fails(self):
+        """
+        Using the blacklisted refresh token at /api/token/refresh/ must fail
+        with HTTP 401 (the blacklist entry prevents re-use).
+        """
+        refresh = self._get_refresh_token()
+        token_str = str(refresh)
+
+        # Logout first
+        logout_client = self._client_with_cookie(token_str)
+        logout_res = logout_client.post('/api/auth/logout/')
+        self.assertEqual(logout_res.status_code, status.HTTP_200_OK)
+
+        # Attempt to refresh with the now-blacklisted token
+        refresh_client = self._client_with_cookie(token_str)
+        res = refresh_client.post('/api/token/refresh/')
+        self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    # ── 4. No cookie → 200 (safe no-op) ─────────────────────────────────────
+
+    def test_logout_without_cookie_returns_200(self):
+        res = self.client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    # ── 5. Unauthenticated (no access token, no cookie) → 200 ───────────────
+
+    def test_logout_unauthenticated_returns_200(self):
+        """AllowAny + no authentication_classes — endpoint must work without any token."""
+        anonymous_client = APIClient()
+        res = anonymous_client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    # ── 6. Garbage token value → 200 (safe no-op) ────────────────────────────
+
+    def test_logout_with_invalid_token_returns_200(self):
+        client = self._client_with_cookie('notavalidtoken')
+        res = client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    # ── 7. Response body does not leak token values ───────────────────────────
+
+    def test_logout_response_does_not_include_token(self):
+        refresh = self._get_refresh_token()
+        token_str = str(refresh)
+        client = self._client_with_cookie(token_str)
+        res = client.post('/api/auth/logout/')
+        response_text = str(res.data)
+        # The raw token string (which is long and JWT-shaped) must not appear.
+        self.assertNotIn(token_str, response_text)
+        # Sanity-check: confirm the fixed message is present instead.
+        self.assertIn('Logged out successfully', response_text)
+
+    # ── 8. Blacklisted token → 200 (idempotent) ──────────────────────────────
+
+    def test_logout_blacklists_refresh_token(self):
+        """
+        After logout, the token's jti must appear in the blacklist table.
+        """
+        from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+        refresh = self._get_refresh_token()
+        token_str = str(refresh)
+
+        client = self._client_with_cookie(token_str)
+        res = client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        jti = refresh['jti']
+        outstanding = OutstandingToken.objects.filter(jti=jti).first()
+        self.assertIsNotNone(outstanding, 'No OutstandingToken found for this jti')
+        self.assertTrue(
+            BlacklistedToken.objects.filter(token=outstanding).exists(),
+            'Token was not added to the blacklist after logout',
+        )
+
+    # ── 9. M4 fix: audit log created on valid logout ─────────────────────────
+
+    def test_logout_creates_audit_log_entry(self):
+        """
+        M4 fix: LogoutView has authentication_classes=[] so request.user is
+        always AnonymousUser. The audit log must still be written by extracting
+        the user_id from the refresh token payload before blacklisting.
+        """
+        from core.models import AuditLog
+        refresh = self._get_refresh_token()
+        client = self._client_with_cookie(str(refresh))
+
+        initial_count = AuditLog.objects.filter(
+            action='user.logout', user=self.user
+        ).count()
+
+        res = client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            AuditLog.objects.filter(action='user.logout', user=self.user).count(),
+            initial_count + 1,
+            'Expected one audit log entry for user.logout after valid logout',
+        )
+
+    # ── 10. M4 fix: no audit log without cookie ───────────────────────────────
+
+    def test_logout_without_cookie_creates_no_audit_log(self):
+        """
+        No refresh cookie → no user identity to log → no audit entry.
+        """
+        from core.models import AuditLog
+        initial_count = AuditLog.objects.filter(action='user.logout').count()
+
+        res = APIClient().post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            AuditLog.objects.filter(action='user.logout').count(),
+            initial_count,
+            'Expected no audit log entry when no refresh cookie is present',
+        )
+
+    # ── 11. M2 fix: delete_cookie uses explicit path='/' ─────────────────────
+
+    def test_logout_cookie_cleared_with_root_path(self):
+        """
+        M2 fix: response.delete_cookie must pass path='/' so the browser
+        matches the cookie regardless of the current URL path.
+        Django's test client exposes cookie attributes via res.cookies.
+        """
+        refresh = self._get_refresh_token()
+        client = self._client_with_cookie(str(refresh))
+        res = client.post('/api/auth/logout/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        cookie = res.cookies.get('refresh_token')
+        self.assertIsNotNone(cookie, 'refresh_token cookie missing from response')
+        self.assertEqual(cookie['path'], '/', 'delete_cookie must use path="/"')
+
+
+# ── H2 fix: InternalResetPasswordView must not return token in production ─────
+
+class InternalResetPasswordViewTests(TestCase):
+    """
+    H2 fix: The internal reset-password endpoint must not return the signed
+    reset token in the response body when DEBUG=False (production mode).
+    In DEBUG=True (dev mode) it may return the token for demo convenience.
+    """
+
+    def setUp(self):
+        self.company = make_company()
+        self.staff_user = CustomUser.objects.create_user(
+            username='staff@internal.local',
+            email='staff@internal.local',
+            password='pass123',
+            role='admin',
+            is_staff=True,
+        )
+        self.staff_user.company = self.company
+        self.staff_user.save()
+        self.target_user = make_admin(self.company, email='target@test.local')
+        self.client = auth_client(self.staff_user)
+
+    def test_reset_token_not_in_response_in_production_mode(self):
+        """
+        H2 fix: With DEBUG=False the endpoint must NOT include 'reset_token'
+        in the response body.
+        """
+        from unittest.mock import patch
+        with patch.object(__import__('django.conf', fromlist=['settings']).settings, 'DEBUG', False):
+            res = self.client.post(f'/api/internal/users/{self.target_user.id}/reset-password/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertNotIn('reset_token', res.data)
+
+    def test_reset_token_returned_in_debug_mode(self):
+        """
+        Dev convenience: In DEBUG=True the endpoint returns the token so
+        developers can test password-reset flow without SMTP.
+        """
+        from unittest.mock import patch
+        with patch.object(__import__('django.conf', fromlist=['settings']).settings, 'DEBUG', True):
+            res = self.client.post(f'/api/internal/users/{self.target_user.id}/reset-password/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertIn('reset_token', res.data)
+
+    def test_reset_unknown_user_returns_404_in_debug_mode(self):
+        """
+        404 for unknown user still works in DEBUG mode (no change to that path).
+        """
+        from unittest.mock import patch
+        with patch.object(__import__('django.conf', fromlist=['settings']).settings, 'DEBUG', True):
+            res = self.client.post('/api/internal/users/999999/reset-password/')
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
