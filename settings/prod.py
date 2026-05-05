@@ -1,5 +1,10 @@
 import os
+from django.core.exceptions import ImproperlyConfigured
 from .base import *
+
+# collectstatic target directory — Gunicorn CMD runs collectstatic before
+# starting workers. Nginx (or WhiteNoise in future) serves files from here.
+STATIC_ROOT = BASE_DIR / "staticfiles"
 
 DEBUG = False
 
@@ -26,3 +31,56 @@ SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 SECURE_HSTS_PRELOAD = True
 SESSION_COOKIE_SECURE = True
 CSRF_COOKIE_SECURE = True
+
+# Redis-backed cache — required in production for shared throttle state
+# across Gunicorn workers. REDIS_URL must be set explicitly; a missing value
+# means throttle counters are NOT shared between workers (silent correctness bug).
+_redis_url = os.environ.get('REDIS_URL')
+if not _redis_url:
+    raise ImproperlyConfigured(
+        "REDIS_URL is required in production. "
+        "Set it to your Redis connection string (e.g. redis://redis:6379/1)."
+    )
+
+CACHES = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": _redis_url,
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            "SOCKET_CONNECT_TIMEOUT": 5,
+            "SOCKET_TIMEOUT": 5,
+            "CONNECTION_POOL_KWARGS": {"max_connections": 50},
+            "IGNORE_EXCEPTIONS": False,
+        },
+        "KEY_PREFIX": "forgeflow",
+    }
+}
+
+# ── Email (Resend via SMTP) ───────────────────────────────────────────────────
+# Hardcoded to SMTP backend in production — do not change to console backend
+# via env var, as that would silently drop all outbound mail in prod.
+EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+EMAIL_HOST = os.environ.get('EMAIL_HOST', '')
+EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() == 'true'
+EMAIL_USE_SSL = os.environ.get('EMAIL_USE_SSL', 'False').lower() == 'true'
+
+
+def _check_email_config(host, password):
+    """Validate required SMTP env vars at startup. Raises ImproperlyConfigured if missing."""
+    if not host:
+        raise ImproperlyConfigured(
+            "EMAIL_HOST is required in production. "
+            "Set it to your SMTP host (e.g. smtp.resend.com)."
+        )
+    if not password:
+        raise ImproperlyConfigured(
+            "EMAIL_HOST_PASSWORD is required in production. "
+            "Set it to your Resend API key (treat as secret, never commit)."
+        )
+
+
+_check_email_config(EMAIL_HOST, EMAIL_HOST_PASSWORD)

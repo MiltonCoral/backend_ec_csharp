@@ -25,6 +25,9 @@ COPY . .
 # Expone el puerto por defecto de Django
 EXPOSE 8000
 
-# Comando por defecto para correr el servidor de desarrollo
-# Nota: La opción 0.0.0.0 es crucial para que sea accesible desde Windows
-CMD ["python", "manage.py", "runserver", "0.0.0.0:8000"]
+# Production CMD: collect static files then start Gunicorn.
+# Dev docker-compose overrides this with runserver via the `command:` key.
+# Workers: 3 is appropriate for a 2-core container (2*CPU+1 guideline).
+# Timeout: 120s accommodates PDF generation and SRI XML signing.
+# Logs: - routes both access and error logs to stdout/stderr for Docker log collection.
+CMD ["sh", "-c", "python manage.py collectstatic --noinput && gunicorn core.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120 --log-level info --access-logfile - --error-logfile -"]
