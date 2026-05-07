@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.schema_permissions import IsStaffOrDebug
+from core.throttles import AuthRateThrottle
 
 from clients.views import ClientViewSet
 from dashboard.views import DashboardView
@@ -28,6 +29,8 @@ from users.views import (
     CookieTokenRefreshView,
     LogoutView,
     LookupSriView,
+    PasswordResetConfirmView,
+    PasswordResetRequestView,
     RegisterView,
     TeamDeactivateView,
     TeamInviteView,
@@ -116,6 +119,10 @@ class InternalResetPasswordView(APIView):
     # Dev-only: returns token directly so admins can test password-reset flow
     # without a working SMTP server. Disabled in production — Task 06 will
     # implement the real email-delivery flow.
+    # L-03 fix: Rate-limited with AuthRateThrottle to prevent brute-force
+    # token generation against internal staff endpoints.
+    throttle_classes = [AuthRateThrottle]
+
     def post(self, request, pk):
         from django.core import signing
         from django.conf import settings
@@ -135,8 +142,8 @@ class InternalResetPasswordView(APIView):
         except CustomUser.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
         token = signing.dumps(
-            {'user_id': user.id},
-            key=settings.SECRET_KEY,
+            {'user_id': user.id, 'email': user.email, 'password_hash': user.password},
+            key=settings.PASSWORD_RESET_TOKEN_SECRET,
             salt='password-reset',
         )
         return Response({'reset_token': token})
@@ -175,6 +182,8 @@ urlpatterns = [
     path('api/auth/validate-ruc/', ValidateRucView.as_view(), name='validate_ruc'),
     path('api/auth/lookup-sri/', LookupSriView.as_view(), name='lookup_sri'),
     path('api/auth/accept-invite/', AcceptInviteView.as_view(), name='accept_invite'),
+    path('api/auth/password-reset/request/', PasswordResetRequestView.as_view(), name='password_reset_request'),
+    path('api/auth/password-reset/confirm/', PasswordResetConfirmView.as_view(), name='password_reset_confirm'),
 
     # Team
     path('api/team/', TeamListView.as_view(), name='team_list'),

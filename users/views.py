@@ -323,10 +323,11 @@ class TeamInviteView(APIView):
             logger.info(
                 '\n'
                 '=== INVITATION TOKEN (demo mode) ===\n'
-                f'User:       {user.email}\n'
-                f'Role:       {user.role}\n'
-                f'Accept URL: {invite_url}\n'
-                '=====================================\n'
+                'User:       %s\n'
+                'Role:       %s\n'
+                'Accept URL: %s/accept-invite?token=REDACTED\n'
+                '=====================================\n',
+                user.email, user.role, frontend_url,
             )
 
         try:
@@ -425,9 +426,10 @@ class TeamReactivateView(APIView):
             logger.info(
                 '\n'
                 '=== REACTIVATION TOKEN (demo mode) ===\n'
-                f'User:       {user.email}\n'
-                f'Accept URL: {invite_url}\n'
-                '=======================================\n'
+                'User:       %s\n'
+                'Accept URL: %s/accept-invite?token=REDACTED\n'
+                '=======================================\n',
+                user.email, frontend_url,
             )
 
         try:
@@ -450,6 +452,7 @@ class TeamReactivateView(APIView):
 
 class AcceptInviteView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [AuthRateThrottle]
 
     def post(self, request):
         serializer = AcceptInviteSerializer(data=request.data)
@@ -479,6 +482,15 @@ class AcceptInviteView(APIView):
         except CustomUser.DoesNotExist:
             return Response({'error': 'Invalid invitation token.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        if user.is_active:
+            return Response({"error": "Invitación ya aceptada."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            validate_password(data['password'], user)
+        except Exception as e:
+            errors = list(e.messages) if hasattr(e, 'messages') else [str(e)]
+            return Response({'error': errors}, status=status.HTTP_400_BAD_REQUEST)
+
         user.is_active = True
         user.set_password(data['password'])
         user.save()
@@ -487,6 +499,101 @@ class AcceptInviteView(APIView):
         response = Response({'access': str(refresh.access_token)})
         _set_refresh_cookie(response, str(refresh))
         return response
+
+
+# ── Password reset ────────────────────────────────────────────────────────────
+
+class PasswordResetRequestView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [AuthRateThrottle]
+
+    def post(self, request):
+        email = request.data.get("email", "").strip().lower()
+        if not email:
+            return Response({"error": "El correo es requerido."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            user = CustomUser.objects.get(email=email, is_active=True)
+            token = signing.dumps(
+                {"user_id": user.id, "email": user.email, "password_hash": user.password},
+                key=settings.PASSWORD_RESET_TOKEN_SECRET,
+                salt="password-reset",
+            )
+            frontend_url = getattr(settings, "FRONTEND_URL", "http://localhost:5173")
+            reset_url = f"{frontend_url}/reset-password?token={token}"
+            body = (
+                f"Hemos recibido una solicitud para restablecer tu contraseña de ForgeFlow.\n\n"
+                f"Haz clic en el enlace para continuar:\n{reset_url}\n\n"
+                f"Este enlace expira en 1 hora.\n\n"
+                f"Si no solicitaste esto, ignora este mensaje."
+            )
+            try:
+                send_mail(
+                    subject="Restablece tu contraseña — ForgeFlow",
+                    message=body,
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=[user.email],
+                    fail_silently=False,
+                )
+            except Exception as e:
+                logger.error("Password reset email delivery failed for user_id=%s: %s", user.id, e)
+        except CustomUser.DoesNotExist:
+            pass
+        return Response(
+            {"detail": "Si esa cuenta existe, recibirás un enlace en tu correo."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetConfirmView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [AuthRateThrottle]
+
+    def post(self, request):
+        token = request.data.get("token", "")
+        password = request.data.get("password", "")
+        if not token or not password:
+            return Response(
+                {"error": "Token y contraseña son requeridos."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            payload = signing.loads(
+                token,
+                key=settings.PASSWORD_RESET_TOKEN_SECRET,
+                salt="password-reset",
+                max_age=3600,
+            )
+        except signing.SignatureExpired:
+            return Response(
+                {"error": "El enlace ha expirado. Solicita uno nuevo."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except signing.BadSignature:
+            return Response({"error": "El enlace es inválido."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            user = CustomUser.objects.get(
+                id=payload["user_id"], email=payload["email"], is_active=True
+            )
+        except CustomUser.DoesNotExist:
+            return Response({"error": "El enlace es inválido."}, status=status.HTTP_400_BAD_REQUEST)
+        if payload.get("password_hash") != user.password:
+            return Response(
+                {"error": "El enlace ya fue utilizado."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            validate_password(password, user)
+        except Exception as e:
+            errors = list(e.messages) if hasattr(e, "messages") else [str(e)]
+            return Response({"error": errors}, status=status.HTTP_400_BAD_REQUEST)
+        user.set_password(password)
+        user.save(update_fields=["password"])
+        from core.audit import log_action
+        log_action(user, "user.password_reset", user)
+        return Response(
+            {"detail": "Contraseña restablecida correctamente."},
+            status=status.HTTP_200_OK,
+        )
 
 
 # ── Company profile ───────────────────────────────────────────────────────────

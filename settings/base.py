@@ -119,7 +119,11 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 COOKIE_SECURE = os.environ.get('COOKIE_SECURE', 'False').lower() == 'true'
 
-INVITE_TOKEN_SECRET = os.environ.get('INVITE_TOKEN_SECRET', SECRET_KEY + '-invite')
+INVITE_TOKEN_SECRET = os.environ.get('INVITE_TOKEN_SECRET', '')
+
+PASSWORD_RESET_TOKEN_SECRET = os.environ.get('PASSWORD_RESET_TOKEN_SECRET', '')
+
+REDIS_URL = os.environ.get('REDIS_URL', 'redis://redis:6379/1')
 
 FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5173')
 

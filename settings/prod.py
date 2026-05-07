@@ -84,3 +84,34 @@ def _check_email_config(host, password):
 
 
 _check_email_config(EMAIL_HOST, EMAIL_HOST_PASSWORD)
+
+
+def _check_invite_token_secret(secret, secret_key):
+    if not secret or secret == secret_key + "-invite":
+        raise ImproperlyConfigured(
+            "INVITE_TOKEN_SECRET must be set to an independent random secret in production. "
+            "Do not use the default derivation from SECRET_KEY."
+        )
+    if len(secret) < 50:
+        raise ImproperlyConfigured(
+            "INVITE_TOKEN_SECRET must be at least 50 characters long."
+        )
+
+
+def _check_password_reset_token_secret(secret, secret_key, invite_secret):
+    if not secret or secret == secret_key + "-password-reset":
+        raise ImproperlyConfigured(
+            "PASSWORD_RESET_TOKEN_SECRET must be set to an independent random secret in production."
+        )
+    if len(secret) < 50:
+        raise ImproperlyConfigured(
+            "PASSWORD_RESET_TOKEN_SECRET must be at least 50 characters long."
+        )
+    if secret == invite_secret:
+        raise ImproperlyConfigured(
+            "PASSWORD_RESET_TOKEN_SECRET must differ from INVITE_TOKEN_SECRET."
+        )
+
+
+_check_invite_token_secret(INVITE_TOKEN_SECRET, SECRET_KEY)
+_check_password_reset_token_secret(PASSWORD_RESET_TOKEN_SECRET, SECRET_KEY, INVITE_TOKEN_SECRET)

@@ -1,4 +1,6 @@
+import os
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.conf import settings
 from django.core import signing
@@ -505,3 +507,776 @@ class InternalResetPasswordViewTests(TestCase):
         with patch.object(__import__('django.conf', fromlist=['settings']).settings, 'DEBUG', True):
             res = self.client.post('/api/internal/users/999999/reset-password/')
         self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+
+
+# ── T02: Cache backend config ─────────────────────────────────────────────────
+
+class CacheBackendConfigTests(TestCase):
+    """Verify test suite uses LocMemCache, not Redis — tests must pass offline."""
+
+    def test_default_cache_backend_is_locmem_in_test_settings(self):
+        from django.core.cache import caches
+        from django.core.cache.backends.locmem import LocMemCache
+        # caches['default'] returns the real backend instance (not a proxy).
+        self.assertIsInstance(
+            caches['default'],
+            LocMemCache,
+            "Test suite must use LocMemCache (not Redis) to pass offline. "
+            "Check DJANGO_SETTINGS_MODULE — should be settings.dev.",
+        )
+
+
+# ── T04: SMTP email configuration ─────────────────────────────────────────────
+
+class TeamInviteEmailTests(TestCase):
+    """
+    Verify that TeamInviteView sends email via send_mail and handles SMTP
+    failures gracefully without rolling back the invited user record.
+    All tests mock send_mail — no real SMTP calls are made.
+    """
+
+    def setUp(self):
+        self.company = make_company()
+        self.admin = make_admin(self.company)
+        self.client = auth_client(self.admin)
+
+    def test_invite_sends_email(self):
+        """
+        POST /api/team/invite/ with valid data calls send_mail with the
+        correct subject, recipient matching the invited email address, and
+        from_email matching settings.DEFAULT_FROM_EMAIL.
+        """
+        with patch('users.views.send_mail') as mock_send:
+            mock_send.return_value = 1  # send_mail returns the number of sent messages
+            res = self.client.post('/api/team/invite/', {
+                'name': 'Jane Doe',
+                'email': 'jane@example.com',
+                'role': 'staff',
+            }, format='json')
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        mock_send.assert_called_once()
+        call_kwargs = mock_send.call_args
+        # Positional or keyword args — unify access via call_args
+        args, kwargs = call_kwargs
+        subject = args[0] if args else kwargs.get('subject')
+        recipient_list = args[3] if len(args) > 3 else kwargs.get('recipient_list')
+        from_email = args[2] if len(args) > 2 else kwargs.get('from_email')
+
+        self.assertIn('Invitación', subject)
+        self.assertIn('jane@example.com', recipient_list)
+        self.assertEqual(from_email, settings.DEFAULT_FROM_EMAIL)
+
+    def test_invite_email_failure_returns_503(self):
+        """
+        When send_mail raises an exception (simulating SMTP failure), the
+        endpoint must return HTTP 503 and the invited user must still exist
+        in the database with is_active=False (user creation is not rolled back).
+        """
+        with patch('users.views.send_mail', side_effect=Exception('SMTP error')):
+            res = self.client.post('/api/team/invite/', {
+                'name': 'Bob Smith',
+                'email': 'bob@example.com',
+                'role': 'staff',
+            }, format='json')
+
+        self.assertEqual(res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        # User must be created even though email failed
+        self.assertTrue(
+            CustomUser.objects.filter(email='bob@example.com').exists(),
+            'Invited user should be created in DB even when email fails',
+        )
+        invited_user = CustomUser.objects.get(email='bob@example.com')
+        self.assertFalse(
+            invited_user.is_active,
+            'Invited user must be inactive until they accept the invite',
+        )
+
+
+class ProdSettingsEmailGuardTests(TestCase):
+    """
+    Verify that the production settings email guard raises ImproperlyConfigured
+    when EMAIL_HOST or EMAIL_HOST_PASSWORD are missing.
+
+    Strategy: settings.prod is not loaded by the dev test runner. We import it
+    inside a patched environment (with REDIS_URL, EMAIL_HOST, EMAIL_HOST_PASSWORD
+    set to valid sentinel values) so the module-level guards pass at import time.
+    sys.modules is reset between tests so each import is fresh.  Once the module
+    is loaded we call _check_email_config directly with the values under test.
+    """
+
+    # Environment that satisfies ALL module-level guards in prod.py so the
+    # module can be imported without raising during setUp.
+    # T06: extended with INVITE_TOKEN_SECRET and PASSWORD_RESET_TOKEN_SECRET so
+    # the new token-hardening guards introduced in Task 06 do not block import.
+    _VALID_PROD_ENV = {
+        'SECRET_KEY': 'test-secret-key-for-prod-settings-test',
+        'REDIS_URL': 'redis://redis:6379/1',
+        'EMAIL_HOST': 'smtp.resend.com',
+        'EMAIL_HOST_USER': 'resend',
+        'EMAIL_HOST_PASSWORD': 're_live_test_key',
+        'INVITE_TOKEN_SECRET': 'a-valid-independent-invite-secret-string-longer-than-50-chars-xyz',
+        'PASSWORD_RESET_TOKEN_SECRET': 'a-valid-independent-reset-secret-string-longer-than-50-chars-xyz',
+    }
+
+    def _import_prod_check_email_config(self):
+        """
+        Import settings.prod with a fully valid environment so the module loads
+        without raising, then return the _check_email_config function.
+
+        Both settings.prod and settings.base are flushed from sys.modules so
+        that os.environ changes made by patch.dict are actually picked up when
+        base.py reads INVITE_TOKEN_SECRET, PASSWORD_RESET_TOKEN_SECRET, etc.
+        """
+        import importlib
+        import sys
+
+        # Remove cached modules so the import is fresh under the patched env.
+        for mod_name in list(sys.modules.keys()):
+            if 'settings.prod' in mod_name or mod_name == 'settings.prod' \
+                    or 'settings.base' in mod_name or mod_name == 'settings.base':
+                del sys.modules[mod_name]
+
+        with patch.dict(os.environ, self._VALID_PROD_ENV, clear=False):
+            prod = importlib.import_module('settings.prod')
+
+        return prod._check_email_config
+
+    def test_missing_email_host_raises_improperly_configured(self):
+        """
+        _check_email_config('', 'some-api-key') must raise ImproperlyConfigured
+        with a message mentioning EMAIL_HOST.
+        """
+        from django.core.exceptions import ImproperlyConfigured
+
+        check_fn = self._import_prod_check_email_config()
+
+        with self.assertRaises(ImproperlyConfigured) as ctx:
+            check_fn('', 're_some_api_key')
+
+        self.assertIn('EMAIL_HOST', str(ctx.exception))
+
+    def test_missing_email_password_raises_improperly_configured(self):
+        """
+        _check_email_config('smtp.resend.com', '') must raise ImproperlyConfigured
+        with a message mentioning EMAIL_HOST_PASSWORD.
+        """
+        from django.core.exceptions import ImproperlyConfigured
+
+        check_fn = self._import_prod_check_email_config()
+
+        with self.assertRaises(ImproperlyConfigured) as ctx:
+            check_fn('smtp.resend.com', '')
+
+        self.assertIn('EMAIL_HOST_PASSWORD', str(ctx.exception))
+
+    def test_valid_email_config_does_not_raise(self):
+        """
+        _check_email_config with both host and password present must not raise.
+        """
+        check_fn = self._import_prod_check_email_config()
+
+        # Should complete without raising
+        try:
+            check_fn('smtp.resend.com', 're_live_abc123')
+        except Exception as exc:
+            self.fail(f'_check_email_config raised unexpectedly: {exc}')
+
+
+# ── T06: Password reset request ───────────────────────────────────────────────
+
+class PasswordResetRequestTests(TestCase):
+    """
+    Tests for POST /api/auth/password-reset/request/
+
+    The endpoint is enumeration-safe: it always returns 200 regardless of
+    whether the email matches an active user, an inactive user, or nobody.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.company = make_company()
+        self.user = CustomUser.objects.create_user(
+            username='reset@test.local',
+            email='reset@test.local',
+            password='pass123',
+            role='staff',
+            is_active=True,
+        )
+        self.user.company = self.company
+        self.user.save()
+        self.client = APIClient()
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_valid_email_returns_200(self):
+        with patch('users.views.send_mail'):
+            res = self.client.post('/api/auth/password-reset/request/', {
+                'email': 'reset@test.local',
+            }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    def test_unknown_email_returns_200(self):
+        with patch('users.views.send_mail'):
+            res = self.client.post('/api/auth/password-reset/request/', {
+                'email': 'nobody@test.local',
+            }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    def test_inactive_user_returns_200(self):
+        inactive = CustomUser.objects.create_user(
+            username='inactive@test.local',
+            email='inactive@test.local',
+            password='pass123',
+            role='staff',
+            is_active=False,
+        )
+        inactive.company = self.company
+        inactive.save()
+        with patch('users.views.send_mail'):
+            res = self.client.post('/api/auth/password-reset/request/', {
+                'email': 'inactive@test.local',
+            }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    def test_sends_email_to_correct_address(self):
+        with patch('users.views.send_mail') as mock_send:
+            mock_send.return_value = 1
+            self.client.post('/api/auth/password-reset/request/', {
+                'email': 'reset@test.local',
+            }, format='json')
+        mock_send.assert_called_once()
+        args, kwargs = mock_send.call_args
+        recipient_list = args[3] if len(args) > 3 else kwargs.get('recipient_list')
+        self.assertIn('reset@test.local', recipient_list)
+
+    def test_email_body_contains_reset_link(self):
+        with patch('users.views.send_mail') as mock_send:
+            mock_send.return_value = 1
+            self.client.post('/api/auth/password-reset/request/', {
+                'email': 'reset@test.local',
+            }, format='json')
+        args, kwargs = mock_send.call_args
+        body = args[1] if len(args) > 1 else kwargs.get('message')
+        self.assertIn('/reset-password?token=', body)
+
+    def test_smtp_failure_still_returns_200(self):
+        with patch('users.views.send_mail', side_effect=Exception('SMTP down')):
+            res = self.client.post('/api/auth/password-reset/request/', {
+                'email': 'reset@test.local',
+            }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+    def test_missing_email_returns_400(self):
+        res = self.client.post('/api/auth/password-reset/request/', {}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+# ── T06: Password reset confirm ───────────────────────────────────────────────
+
+class PasswordResetConfirmTests(TestCase):
+    """
+    Tests for POST /api/auth/password-reset/confirm/
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.company = make_company()
+        self.user = CustomUser.objects.create_user(
+            username='confirm@test.local',
+            email='confirm@test.local',
+            password='OldPassword123!',
+            role='staff',
+            is_active=True,
+        )
+        self.user.company = self.company
+        self.user.save()
+        self.client = APIClient()
+        self.valid_token = signing.dumps(
+            {'user_id': self.user.id, 'email': self.user.email, 'password_hash': self.user.password},
+            key=settings.PASSWORD_RESET_TOKEN_SECRET,
+            salt='password-reset',
+        )
+
+    def test_valid_token_sets_password(self):
+        res = self.client.post('/api/auth/password-reset/confirm/', {
+            'token': self.valid_token,
+            'password': 'NewStrongPass99!',
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password('NewStrongPass99!'))
+
+    def test_expired_token_returns_400(self):
+        from unittest.mock import patch as mock_patch
+        with mock_patch(
+            'users.views.signing.loads',
+            side_effect=signing.SignatureExpired('expired'),
+        ):
+            res = self.client.post('/api/auth/password-reset/confirm/', {
+                'token': self.valid_token,
+                'password': 'NewStrongPass99!',
+            }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('expirado', res.data.get('error', '').lower())
+
+    def test_invalid_token_returns_400(self):
+        res = self.client.post('/api/auth/password-reset/confirm/', {
+            'token': 'completelygarbagetoken',
+            'password': 'NewStrongPass99!',
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_tampered_token_returns_400(self):
+        res = self.client.post('/api/auth/password-reset/confirm/', {
+            'token': self.valid_token + 'x',
+            'password': 'NewStrongPass99!',
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_missing_fields_returns_400(self):
+        res = self.client.post('/api/auth/password-reset/confirm/', {}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_weak_password_returns_400(self):
+        res = self.client.post('/api/auth/password-reset/confirm/', {
+            'token': self.valid_token,
+            'password': 'abc',
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_creates_audit_log(self):
+        from core.models import AuditLog
+        initial_count = AuditLog.objects.filter(
+            action='user.password_reset', user=self.user
+        ).count()
+        res = self.client.post('/api/auth/password-reset/confirm/', {
+            'token': self.valid_token,
+            'password': 'NewStrongPass99!',
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            AuditLog.objects.filter(action='user.password_reset', user=self.user).count(),
+            initial_count + 1,
+        )
+
+
+# ── T06: Invite token secret hardening ───────────────────────────────────────
+
+class InviteTokenSecretHardeningTests(TestCase):
+    """
+    Verify that prod.py guard functions raise ImproperlyConfigured when
+    INVITE_TOKEN_SECRET or PASSWORD_RESET_TOKEN_SECRET are missing or set to
+    their insecure default derivations.
+
+    Strategy: import settings.prod with ALL guards satisfied (using _VALID_PROD_ENV
+    that now includes both token secrets), then call the guard functions directly
+    with the values under test.
+    """
+
+    _VALID_PROD_ENV = {
+        'SECRET_KEY': 'test-secret-key-for-prod-settings-test',
+        'REDIS_URL': 'redis://redis:6379/1',
+        'EMAIL_HOST': 'smtp.resend.com',
+        'EMAIL_HOST_USER': 'resend',
+        'EMAIL_HOST_PASSWORD': 're_live_test_key',
+        'INVITE_TOKEN_SECRET': 'a-valid-independent-invite-secret-string-longer-than-50-chars-xyz',
+        'PASSWORD_RESET_TOKEN_SECRET': 'a-valid-independent-reset-secret-string-longer-than-50-chars-xyz',
+    }
+
+    def _import_prod_guard_functions(self):
+        """
+        Import settings.prod with a fully valid environment so the module loads
+        without raising, then return the two token-secret guard functions.
+
+        Both settings.prod and settings.base are flushed from sys.modules so
+        that os.environ changes made by patch.dict are actually picked up when
+        base.py reads INVITE_TOKEN_SECRET and PASSWORD_RESET_TOKEN_SECRET.
+        """
+        import importlib
+        import sys
+
+        for mod_name in list(sys.modules.keys()):
+            if 'settings.prod' in mod_name or mod_name == 'settings.prod' \
+                    or 'settings.base' in mod_name or mod_name == 'settings.base':
+                del sys.modules[mod_name]
+
+        with patch.dict(os.environ, self._VALID_PROD_ENV, clear=False):
+            prod = importlib.import_module('settings.prod')
+
+        return prod._check_invite_token_secret, prod._check_password_reset_token_secret
+
+    def test_invite_secret_raises_if_missing(self):
+        from django.core.exceptions import ImproperlyConfigured
+        check_invite, _ = self._import_prod_guard_functions()
+        with self.assertRaises(ImproperlyConfigured):
+            check_invite('', 'somekey')
+
+    def test_invite_secret_raises_if_equals_default(self):
+        from django.core.exceptions import ImproperlyConfigured
+        check_invite, _ = self._import_prod_guard_functions()
+        with self.assertRaises(ImproperlyConfigured):
+            check_invite('somekey-invite', 'somekey')
+
+    def test_password_reset_secret_raises_if_missing(self):
+        from django.core.exceptions import ImproperlyConfigured
+        _, check_reset = self._import_prod_guard_functions()
+        with self.assertRaises(ImproperlyConfigured):
+            check_reset('', 'somekey', 'different-invite-secret-of-adequate-length-123456789')
+
+    def test_password_reset_secret_raises_if_equals_default(self):
+        from django.core.exceptions import ImproperlyConfigured
+        _, check_reset = self._import_prod_guard_functions()
+        with self.assertRaises(ImproperlyConfigured):
+            check_reset('somekey-password-reset', 'somekey', 'different-invite-secret-of-adequate-length-123456789')
+
+    def test_both_valid_does_not_raise(self):
+        check_invite, check_reset = self._import_prod_guard_functions()
+        invite_secret = 'an-independent-random-invite-secret-of-adequate-length-xyz'
+        reset_secret = 'an-independent-random-reset-secret-of-adequate-length-abc'
+        try:
+            check_invite(invite_secret, 'somekey')
+            check_reset(reset_secret, 'somekey', invite_secret)
+        except Exception as exc:
+            self.fail(f'Guard functions raised unexpectedly: {exc}')
+
+    # ── L-01: Length enforcement ──────────────────────────────────────────────
+
+    def test_invite_secret_raises_if_too_short(self):
+        from django.core.exceptions import ImproperlyConfigured
+        check_invite, _ = self._import_prod_guard_functions()
+        with self.assertRaises(ImproperlyConfigured):
+            check_invite('x' * 49, 'somekey')
+
+    def test_password_reset_secret_raises_if_too_short(self):
+        from django.core.exceptions import ImproperlyConfigured
+        _, check_reset = self._import_prod_guard_functions()
+        different_invite = 'different_' + 'x' * 50
+        with self.assertRaises(ImproperlyConfigured):
+            check_reset('x' * 49, 'somekey', different_invite)
+
+    def test_password_reset_secret_raises_if_same_as_invite(self):
+        from django.core.exceptions import ImproperlyConfigured
+        _, check_reset = self._import_prod_guard_functions()
+        shared_secret = 'a' * 50
+        with self.assertRaises(ImproperlyConfigured):
+            check_reset(shared_secret, 'somekey', shared_secret)
+
+
+# ── T06: AcceptInviteView already-active guard ────────────────────────────────
+
+class AcceptInviteL02FixTests(TestCase):
+    """
+    Verify that AcceptInviteView returns 400 when the invited user is already
+    active (i.e., they have already accepted the invite — replay-prevention fix).
+    """
+
+    def test_already_active_user_returns_400(self):
+        company = make_company(ruc=NATURAL_PERSON_RUC2, name='InviteCo')
+        # Create an already-active user (simulates post-acceptance state)
+        user = CustomUser.objects.create_user(
+            username='already@test.local',
+            email='already@test.local',
+            password='SomePassword1!',
+            role='staff',
+            is_active=True,
+        )
+        user.company = company
+        user.save()
+
+        # Build a valid invite token for this active user
+        token = signing.dumps(
+            {'user_id': user.id, 'email': user.email},
+            key=settings.INVITE_TOKEN_SECRET,
+            salt='invite',
+        )
+
+        res = APIClient().post('/api/auth/accept-invite/', {
+            'token': token,
+            'password': 'NewPassword99!',
+        }, format='json')
+
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('Invitación ya aceptada', res.data.get('error', ''))
+
+
+# ── T06 Security Review: H-01 InternalResetPasswordView token fix ─────────────
+
+class InternalResetPasswordH01Tests(TestCase):
+    """
+    H-01 fix: InternalResetPasswordView (DEBUG=True) must sign with
+    PASSWORD_RESET_TOKEN_SECRET (not SECRET_KEY), include email and
+    password_hash in payload, and use salt='password-reset' so tokens
+    are accepted by PasswordResetConfirmView and are single-use.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.company = make_company()
+        self.staff_user = CustomUser.objects.create_user(
+            username='staff@h01.local',
+            email='staff@h01.local',
+            password='pass123',
+            role='admin',
+            is_staff=True,
+        )
+        self.staff_user.company = self.company
+        self.staff_user.save()
+        self.target_user = CustomUser.objects.create_user(
+            username='target@h01.local',
+            email='target@h01.local',
+            password='OldPassword123!',
+            role='staff',
+            is_active=True,
+        )
+        self.target_user.company = self.company
+        self.target_user.save()
+        self.client = auth_client(self.staff_user)
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_debug_token_uses_password_reset_secret(self):
+        """
+        H-01: In DEBUG mode, the token returned by InternalResetPasswordView
+        must be accepted by PasswordResetConfirmView (proving it is signed with
+        PASSWORD_RESET_TOKEN_SECRET and salt='password-reset').
+        """
+        from unittest.mock import patch
+        with patch.object(
+            __import__('django.conf', fromlist=['settings']).settings, 'DEBUG', True
+        ):
+            res = self.client.post(
+                f'/api/internal/users/{self.target_user.id}/reset-password/'
+            )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        reset_token = res.data.get('reset_token')
+        self.assertIsNotNone(reset_token, 'reset_token missing from DEBUG response')
+
+        # The token must be usable by PasswordResetConfirmView
+        confirm_res = APIClient().post('/api/auth/password-reset/confirm/', {
+            'token': reset_token,
+            'password': 'NewSecurePass99!',
+        }, format='json')
+        self.assertEqual(confirm_res.status_code, status.HTTP_200_OK)
+        self.target_user.refresh_from_db()
+        self.assertTrue(self.target_user.check_password('NewSecurePass99!'))
+
+    def test_debug_token_is_single_use(self):
+        """
+        H-01 + M-03: A token generated in DEBUG mode must be rejected on the
+        second use because the password hash changed after the first confirm.
+        """
+        from unittest.mock import patch
+        with patch.object(
+            __import__('django.conf', fromlist=['settings']).settings, 'DEBUG', True
+        ):
+            res = self.client.post(
+                f'/api/internal/users/{self.target_user.id}/reset-password/'
+            )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        reset_token = res.data.get('reset_token')
+
+        # First use — must succeed
+        confirm_client = APIClient()
+        first_res = confirm_client.post('/api/auth/password-reset/confirm/', {
+            'token': reset_token,
+            'password': 'NewSecurePass99!',
+        }, format='json')
+        self.assertEqual(first_res.status_code, status.HTTP_200_OK)
+
+        # Second use — must be rejected (password hash changed)
+        second_res = confirm_client.post('/api/auth/password-reset/confirm/', {
+            'token': reset_token,
+            'password': 'AnotherPass88!',
+        }, format='json')
+        self.assertEqual(second_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('ya fue utilizado', second_res.data.get('error', ''))
+
+
+# ── T06 Security Review: M-01 AcceptInviteView weak password ─────────────────
+
+class AcceptInviteWeakPasswordTests(TestCase):
+    """
+    M-01 fix: AcceptInviteView must call validate_password before set_password
+    and return 400 for passwords that fail Django's AUTH_PASSWORD_VALIDATORS.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.company = make_company(ruc=NATURAL_PERSON_RUC2, name='WeakPassCo')
+        self.user = CustomUser.objects.create(
+            username='weakpass@test.local',
+            email='weakpass@test.local',
+            role='staff',
+            is_active=False,
+        )
+        self.user.company = self.company
+        self.user.set_unusable_password()
+        self.user.save()
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_invite_weak_password_returns_400(self):
+        """
+        M-01: A password that passes serializer min_length (8 chars) but fails
+        Django's validate_password (all-numeric) must return 400 with 'error' key.
+        """
+        token = signing.dumps(
+            {'user_id': self.user.id, 'email': self.user.email},
+            key=settings.INVITE_TOKEN_SECRET,
+            salt='invite',
+        )
+        res = APIClient().post('/api/auth/accept-invite/', {
+            'token': token,
+            'password': '12345678',  # passes min_length=8 but fails NumericPasswordValidator
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('error', res.data)
+
+
+# ── T06 Security Review: M-02 PasswordResetConfirmView throttle ──────────────
+
+class PasswordResetConfirmThrottleTests(TestCase):
+    """
+    M-02 fix: PasswordResetConfirmView must declare AuthRateThrottle.
+    """
+
+    def test_confirm_view_has_auth_rate_throttle(self):
+        from users.views import PasswordResetConfirmView
+        from core.throttles import AuthRateThrottle
+        self.assertIn(
+            AuthRateThrottle,
+            PasswordResetConfirmView.throttle_classes,
+            'PasswordResetConfirmView must have AuthRateThrottle in throttle_classes',
+        )
+
+
+# ── T06 Security Review: M-02 PasswordResetConfirmView throttle integration ───
+
+class PasswordResetConfirmThrottleIntegrationTests(TestCase):
+    """
+    Integration test: verifies PasswordResetConfirmView returns HTTP 429 after
+    the AuthRateThrottle limit is exceeded.
+
+    Uses override_settings to set a low throttle rate so the test only needs
+    3+1 requests. cache.clear() in setUp/tearDown prevents state from bleeding
+    between tests.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_password_reset_confirm_returns_429_after_limit(self):
+        from django.core.cache import cache
+        from rest_framework.throttling import SimpleRateThrottle
+
+        test_rates = {
+            'auth': '3/minute',
+            'anon': '60/minute',
+            'user': '1000/hour',
+            'validate_ruc': '60/minute',
+        }
+
+        with patch.object(SimpleRateThrottle, 'THROTTLE_RATES', test_rates):
+            cache.clear()
+            client = APIClient()
+
+            # Three requests — each should not be throttled (all return non-429)
+            for i in range(3):
+                res = client.post('/api/auth/password-reset/confirm/', {
+                    'token': 'invalid-token',
+                    'password': 'SomePassword1!',
+                }, format='json')
+                self.assertNotEqual(
+                    res.status_code,
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    f'Request {i + 1} was unexpectedly throttled before the limit',
+                )
+
+            # Fourth request — must be throttled
+            res = client.post('/api/auth/password-reset/confirm/', {
+                'token': 'invalid-token',
+                'password': 'SomePassword1!',
+            }, format='json')
+            self.assertEqual(
+                res.status_code,
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                'PasswordResetConfirmView must return 429 after auth throttle limit is exceeded',
+            )
+
+
+# ── T06 Security Review: M-03 single-use reset token ─────────────────────────
+
+class PasswordResetTokenSingleUseTests(TestCase):
+    """
+    M-03 fix: A password-reset token must be rejected on the second use because
+    the password_hash in the token no longer matches the stored hash.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.company = make_company()
+        self.user = CustomUser.objects.create_user(
+            username='singleuse@test.local',
+            email='singleuse@test.local',
+            password='OldPassword123!',
+            role='staff',
+            is_active=True,
+        )
+        self.user.company = self.company
+        self.user.save()
+        self.client = APIClient()
+        # Token includes password_hash so single-use check can work
+        self.token = signing.dumps(
+            {
+                'user_id': self.user.id,
+                'email': self.user.email,
+                'password_hash': self.user.password,
+            },
+            key=settings.PASSWORD_RESET_TOKEN_SECRET,
+            salt='password-reset',
+        )
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_token_cannot_be_reused_after_successful_reset(self):
+        """
+        M-03: Confirming a reset once changes the stored hash. The same token
+        must be rejected with 400 on the second attempt.
+        """
+        # First confirm — must succeed
+        first_res = self.client.post('/api/auth/password-reset/confirm/', {
+            'token': self.token,
+            'password': 'NewStrongPass99!',
+        }, format='json')
+        self.assertEqual(first_res.status_code, status.HTTP_200_OK)
+
+        # Second confirm with the same token — must fail
+        second_res = self.client.post('/api/auth/password-reset/confirm/', {
+            'token': self.token,
+            'password': 'AnotherPass88!',
+        }, format='json')
+        self.assertEqual(second_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('ya fue utilizado', second_res.data.get('error', ''))
