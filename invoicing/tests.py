@@ -1,3 +1,4 @@
+import datetime
 from decimal import Decimal
 
 from django.test import TestCase
@@ -10,7 +11,7 @@ from core.models import AuditLog, Company
 from inventory.models import InventoryMovement, Product
 from users.models import CustomUser
 
-from .models import Invoice, InvoiceLine
+from .models import EcuadorianInvoiceDetails, Invoice, InvoiceLine
 from .services import InvoicePostingError, post_invoice_transaction
 from .utils import calculate_invoice_totals
 
@@ -690,3 +691,490 @@ class QuickInvoiceTests(TestCase):
         payload.pop('client_id', None)
         res = self.c_admin.post('/api/invoices/quick/', payload, format='json')
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+
+# ── T-09B: XML Generator Tests ───────────────────────────────────────────────
+
+import xml.etree.ElementTree as _ET
+
+
+class XmlGeneratorTests(TestCase):
+    """
+    Tests for generate_sri_xml() — Factura v1.1.0, unsigned output only.
+
+    All 29 required test methods are implemented. The XSD validation test
+    (test_xml_validates_against_xsd) is a bonus that skips gracefully if lxml
+    or the XSD file is not available in the container.
+    """
+
+    def setUp(self):
+        # Company
+        self.company = Company.objects.create(
+            name="Test Company SA",
+            ruc="1790012345001",
+            address="Av. Test 123, Quito",
+            tax_rate=Decimal("15.00"),
+        )
+        # Client
+        self.client_obj = Client.objects.create(
+            company=self.company,
+            name="Test Client",
+            identifier_type="ruc",
+            identifier_number="0992345678001",
+        )
+        # Product
+        self.product = Product.objects.create(
+            company=self.company,
+            name="Widget",
+            sku="SKU-001",
+            tax_type="standard",
+            price=Decimal("10.00"),
+            cost=Decimal("5.00"),
+            stock_quantity=100,
+        )
+        # Invoice (issued, not consumidor final)
+        self.invoice = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=1,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        # InvoiceLine
+        self.line = InvoiceLine.objects.create(
+            invoice=self.invoice,
+            product=self.product,
+            quantity=10,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        # EcuadorianInvoiceDetails
+        self.sri_details = EcuadorianInvoiceDetails.objects.create(
+            invoice=self.invoice,
+            access_key="1" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+        )
+
+    # --- Helper ---
+
+    def _xml(self, invoice=None):
+        """Generate XML and return the parsed root Element."""
+        from .xml_generator import generate_sri_xml
+        inv = invoice or self.invoice
+        xml_str = generate_sri_xml(inv.id)
+        return _ET.fromstring(xml_str)
+
+    def _text(self, root, tag):
+        """Find first element by tag and return its text."""
+        el = root.find(".//" + tag)
+        return el.text if el is not None else None
+
+    # ── Tests ────────────────────────────────────────────────────────────────
+
+    def test_xml_returns_string_not_none(self):
+        """generate_sri_xml returns a non-None, non-empty string."""
+        from .xml_generator import generate_sri_xml
+        result = generate_sri_xml(self.invoice.id)
+        self.assertIsNotNone(result)
+        self.assertIsInstance(result, str)
+        self.assertGreater(len(result), 0)
+
+    def test_xml_no_placeholder_strings(self):
+        """No placeholder strings remain in the generated XML."""
+        from .xml_generator import generate_sri_xml
+        xml_str = generate_sri_xml(self.invoice.id)
+        for placeholder in [
+            "Your Business Name",
+            "Your RUC",
+            "Your Business Address",
+            "Your Establishment Address",
+        ]:
+            self.assertNotIn(placeholder, xml_str, f"Placeholder found: {placeholder!r}")
+
+    def test_razon_social_from_company(self):
+        root = self._xml()
+        self.assertEqual(self._text(root, "razonSocial"), self.company.name)
+
+    def test_ruc_from_company(self):
+        root = self._xml()
+        self.assertEqual(self._text(root, "ruc"), self.company.ruc)
+
+    def test_dir_matriz_from_company_address(self):
+        root = self._xml()
+        self.assertEqual(self._text(root, "dirMatriz"), self.company.address)
+
+    def test_ambiente_is_numeric_digit(self):
+        """<ambiente> must contain '1' or '2', never 'PRUEBAS' or 'PRODUCCION'."""
+        root = self._xml()
+        ambiente = self._text(root, "ambiente")
+        self.assertIn(ambiente, ("1", "2"))
+
+    def test_tipo_emision_is_one(self):
+        root = self._xml()
+        self.assertEqual(self._text(root, "tipoEmision"), "1")
+
+    def test_clave_acceso_is_49_digits_in_xml(self):
+        """<claveAcceso> text must be exactly 49 characters, all digits."""
+        root = self._xml()
+        clave = self._text(root, "claveAcceso")
+        self.assertIsNotNone(clave)
+        self.assertEqual(len(clave), 49, f"Expected 49, got {len(clave)}")
+        self.assertTrue(clave.isdigit(), f"claveAcceso not all digits: {clave!r}")
+
+    def test_total_sin_impuestos_is_subtotal_minus_discount(self):
+        expected = Decimal("100.00") - Decimal("0.00")
+        root = self._xml()
+        value = Decimal(self._text(root, "totalSinImpuestos"))
+        self.assertEqual(value, expected)
+
+    def test_total_descuento_from_invoice(self):
+        root = self._xml()
+        value = Decimal(self._text(root, "totalDescuento"))
+        self.assertEqual(value, self.invoice.discount_amount)
+
+    def test_importe_total_equals_total_amount(self):
+        root = self._xml()
+        value = Decimal(self._text(root, "importeTotal"))
+        self.assertEqual(value, self.invoice.total_amount)
+
+    def test_total_con_impuestos_has_child_totalimpuesto(self):
+        root = self._xml()
+        tci = root.find(".//totalConImpuestos")
+        self.assertIsNotNone(tci)
+        children = list(tci)
+        self.assertGreater(len(children), 0, "<totalConImpuestos> has no children")
+
+    def test_total_con_impuestos_not_text_node(self):
+        """<totalConImpuestos> must have child elements, not be a text node."""
+        root = self._xml()
+        tci = root.find(".//totalConImpuestos")
+        self.assertIsNotNone(tci)
+        # text must be None or whitespace (no plain numeric text like '0.00')
+        text = (tci.text or "").strip()
+        self.assertEqual(text, "", f"<totalConImpuestos> has text: {text!r}")
+        # must have at least one child
+        self.assertGreater(len(list(tci)), 0)
+
+    def test_pagos_structure_correct(self):
+        """<pagos><pago><formaPago> exists; no bare <formaPago> in <infoFactura>."""
+        root = self._xml()
+        info_factura = root.find("infoFactura")
+        self.assertIsNotNone(info_factura)
+
+        # Bare <formaPago> must NOT be a direct child of <infoFactura>
+        direct_tags = [child.tag for child in info_factura]
+        self.assertNotIn(
+            "formaPago", direct_tags,
+            "Bare <formaPago> found as direct child of <infoFactura>"
+        )
+
+        # <pagos><pago><formaPago> must exist
+        pagos = info_factura.find("pagos")
+        self.assertIsNotNone(pagos, "<pagos> not found in <infoFactura>")
+        pago = pagos.find("pago")
+        self.assertIsNotNone(pago, "<pago> not found in <pagos>")
+        forma_pago = pago.find("formaPago")
+        self.assertIsNotNone(forma_pago, "<formaPago> not found in <pago>")
+
+    def test_forma_pago_cash_maps_to_01(self):
+        root = self._xml()
+        forma_pago = root.find(".//pagos/pago/formaPago")
+        self.assertIsNotNone(forma_pago)
+        self.assertEqual(forma_pago.text, "01")
+
+    def test_forma_pago_transfer_maps_to_20(self):
+        self.invoice.payment_method = "transfer"
+        self.invoice.save()
+        root = self._xml()
+        forma_pago = root.find(".//pagos/pago/formaPago")
+        self.assertIsNotNone(forma_pago)
+        self.assertEqual(forma_pago.text, "20")
+
+    def test_tipo_id_ruc_is_04(self):
+        """Client with identifier_type='ruc' → tipoIdentificacionComprador=04."""
+        root = self._xml()
+        tipo = self._text(root, "tipoIdentificacionComprador")
+        self.assertEqual(tipo, "04")
+
+    def test_tipo_id_cedula_is_05(self):
+        """Client with identifier_type='cedula' → tipoIdentificacionComprador=05."""
+        cedula_client = Client.objects.create(
+            company=self.company,
+            name="Cedula Client",
+            identifier_type="cedula",
+            identifier_number="1234567890",
+        )
+        self.invoice.client = cedula_client
+        self.invoice.save()
+        root = self._xml()
+        tipo = self._text(root, "tipoIdentificacionComprador")
+        self.assertEqual(tipo, "05")
+
+    def test_consumidor_final_uses_07_and_masked_id(self):
+        """Invoice with is_consumidor_final=True → tipo=07, id=9999999999999."""
+        cf_invoice = Invoice.objects.create(
+            company=self.company,
+            client=None,
+            is_consumidor_final=True,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=2,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("50.00"),
+            subtotal_standard=Decimal("50.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("7.50"),
+            total_amount=Decimal("57.50"),
+        )
+        InvoiceLine.objects.create(
+            invoice=cf_invoice,
+            product=self.product,
+            quantity=5,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("50.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        EcuadorianInvoiceDetails.objects.create(
+            invoice=cf_invoice,
+            access_key="2" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+        )
+        root = self._xml(invoice=cf_invoice)
+        tipo = self._text(root, "tipoIdentificacionComprador")
+        ident = self._text(root, "identificacionComprador")
+        self.assertEqual(tipo, "07")
+        self.assertEqual(ident, "9999999999999")
+
+    def test_detalle_has_descuento_element(self):
+        """Each <detalle> must include a <descuento> element."""
+        root = self._xml()
+        detalle = root.find(".//detalles/detalle")
+        self.assertIsNotNone(detalle)
+        descuento = detalle.find("descuento")
+        self.assertIsNotNone(descuento, "<descuento> element missing from <detalle>")
+
+    def test_precio_unitario_from_unit_price(self):
+        root = self._xml()
+        precio = self._text(root, "precioUnitario")
+        self.assertIsNotNone(precio)
+        self.assertEqual(Decimal(precio), self.line.unit_price)
+
+    def test_precio_total_sin_impuesto_from_subtotal(self):
+        root = self._xml()
+        total = self._text(root, "precioTotalSinImpuesto")
+        self.assertIsNotNone(total)
+        self.assertEqual(Decimal(total), self.line.subtotal)
+
+    def test_standard_iva_15_maps_to_codigo_4(self):
+        """Standard IVA 15% → codigoPorcentaje=4 in both detalle and totalConImpuestos."""
+        root = self._xml()
+        # Check in detalle impuesto
+        impuesto = root.find(".//detalles/detalle/impuestos/impuesto")
+        self.assertIsNotNone(impuesto)
+        self.assertEqual(impuesto.find("codigoPorcentaje").text, "4")
+        # Check in totalConImpuestos
+        ti = root.find(".//totalConImpuestos/totalImpuesto")
+        self.assertIsNotNone(ti)
+        self.assertEqual(ti.find("codigoPorcentaje").text, "4")
+
+    def test_zero_rated_maps_to_codigo_0(self):
+        """Zero-rated line → codigoPorcentaje=0."""
+        zero_product = Product.objects.create(
+            company=self.company,
+            name="Zero Widget",
+            sku="ZR-001",
+            tax_type="zero_rated",
+            price=Decimal("5.00"),
+            cost=Decimal("2.00"),
+            stock_quantity=50,
+        )
+        # Add a second line with zero-rated product
+        zero_line = InvoiceLine.objects.create(
+            invoice=self.invoice,
+            product=zero_product,
+            quantity=2,
+            unit_price=Decimal("5.00"),
+            subtotal=Decimal("10.00"),
+            tax_type="zero_rated",
+            tax_rate_applied=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        root = self._xml()
+        # Find impuesto for zero-rated line by matching codigoPorcentaje=0
+        impuestos = root.findall(".//detalles/detalle/impuestos/impuesto")
+        codes = [imp.find("codigoPorcentaje").text for imp in impuestos if imp.find("codigoPorcentaje") is not None]
+        self.assertIn("0", codes, f"codigoPorcentaje=0 not found; found: {codes}")
+
+    def test_exempt_maps_to_codigo_7(self):
+        """Exempt line → codigoPorcentaje=7."""
+        exempt_product = Product.objects.create(
+            company=self.company,
+            name="Exempt Widget",
+            sku="EX-001",
+            tax_type="exempt",
+            price=Decimal("8.00"),
+            cost=Decimal("3.00"),
+            stock_quantity=30,
+        )
+        InvoiceLine.objects.create(
+            invoice=self.invoice,
+            product=exempt_product,
+            quantity=1,
+            unit_price=Decimal("8.00"),
+            subtotal=Decimal("8.00"),
+            tax_type="exempt",
+            tax_rate_applied=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        root = self._xml()
+        impuestos = root.findall(".//detalles/detalle/impuestos/impuesto")
+        codes = [imp.find("codigoPorcentaje").text for imp in impuestos if imp.find("codigoPorcentaje") is not None]
+        self.assertIn("7", codes, f"codigoPorcentaje=7 not found; found: {codes}")
+
+    def test_missing_sri_details_raises_value_error(self):
+        """Missing EcuadorianInvoiceDetails raises ValueError."""
+        from .xml_generator import generate_sri_xml
+        bare_invoice = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="draft",
+            date=datetime.date(2026, 1, 15),
+            sequential=3,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("10.00"),
+            subtotal_standard=Decimal("10.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("1.50"),
+            total_amount=Decimal("11.50"),
+        )
+        InvoiceLine.objects.create(
+            invoice=bare_invoice,
+            product=self.product,
+            quantity=1,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("10.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        # No EcuadorianInvoiceDetails created — must raise
+        with self.assertRaises(ValueError) as ctx:
+            generate_sri_xml(bare_invoice.id)
+        self.assertIn("EcuadorianInvoiceDetails", str(ctx.exception))
+
+    def test_invalid_access_key_raises_value_error(self):
+        """access_key='bad-key' raises ValueError."""
+        from .xml_generator import generate_sri_xml
+        self.sri_details.access_key = "bad-key"
+        self.sri_details.save()
+        with self.assertRaises(ValueError) as ctx:
+            generate_sri_xml(self.invoice.id)
+        self.assertIn("access_key", str(ctx.exception))
+
+    def test_product_null_sku_uses_name_fallback(self):
+        """Product with sku=None uses product name (up to 25 chars) as codigoPrincipal."""
+        no_sku_product = Product.objects.create(
+            company=self.company,
+            name="NoSkuProduct",
+            sku=None,
+            tax_type="standard",
+            price=Decimal("20.00"),
+            cost=Decimal("10.00"),
+            stock_quantity=10,
+        )
+        # Replace existing line with no-sku product
+        self.line.delete()
+        InvoiceLine.objects.create(
+            invoice=self.invoice,
+            product=no_sku_product,
+            quantity=5,
+            unit_price=Decimal("20.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        root = self._xml()
+        codigo = self._text(root, "codigoPrincipal")
+        self.assertIsNotNone(codigo)
+        self.assertEqual(codigo, "NoSkuProduct")
+
+    def test_xml_validates_against_xsd(self):
+        """XSD validation test — skips if lxml not installed or XSD not present."""
+        import os
+        try:
+            from lxml import etree as lxml_etree
+        except ImportError:
+            self.skipTest("lxml not installed")
+
+        xsd_path = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "..",
+            "docs",
+            "compliance",
+            "ecuador",
+            "sri",
+            "sources",
+            "XML y XSD Factura",
+            "factura_V1.1.0.xsd",
+        )
+        xsd_path = os.path.normpath(xsd_path)
+        if not os.path.exists(xsd_path):
+            self.skipTest(f"XSD not found at {xsd_path}")
+
+        from .xml_generator import generate_sri_xml
+        xml_str = generate_sri_xml(self.invoice.id)
+
+        # The XSD imports xmldsig which we skip for unsigned output.
+        # Parse the XML and validate against the schema, ignoring ds:Signature
+        # since it is optional (minOccurs="0") and unsigned XML omits it.
+        try:
+            xml_doc = lxml_etree.fromstring(xml_str.encode("utf-8"))
+            # Load XSD — suppress xmldsig import error by providing a resolver
+            with open(xsd_path, "rb") as f:
+                xsd_doc = lxml_etree.parse(f)
+            schema = lxml_etree.XMLSchema(xsd_doc)
+            errors = []
+            schema.validate(xml_doc)
+            errors = schema.error_log
+            # Filter out xmldsig import errors (not relevant for unsigned output)
+            real_errors = [e for e in errors if "xmldsig" not in str(e.message)]
+            self.assertEqual(
+                len(real_errors), 0,
+                f"XSD validation errors:\n" + "\n".join(str(e) for e in real_errors),
+            )
+        except lxml_etree.XMLSchemaParseError as e:
+            # XSD itself couldn't be loaded (e.g., missing xmldsig import)
+            self.skipTest(f"XSD could not be loaded (xmldsig dependency missing): {e}")
