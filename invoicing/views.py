@@ -15,7 +15,15 @@ from inventory.models import Product
 
 from .models import Invoice, InvoiceLine
 from .serializers import InvoiceListSerializer, InvoiceSerializer
-from .services import InvoicePostingError, cancel_invoice, pay_invoice, post_invoice_transaction
+from .services import (
+    InvoicePostingError,
+    cancel_invoice,
+    mark_sri_authorized,
+    mark_sri_rejected,
+    mark_sri_submitted,
+    pay_invoice,
+    post_invoice_transaction,
+)
 from .utils import calculate_invoice_totals, calculate_line
 
 
@@ -72,7 +80,7 @@ class InvoiceViewSet(CompanyModelViewSet):
     def get_permissions(self):
         if self.action == 'cancel':
             return [IsCompanyAdmin()]
-        if self.action in ('issue', 'quick'):
+        if self.action in ('issue', 'quick', 'mark_submitted', 'mark_authorized', 'mark_rejected'):
             return [IsAdminOrStaff()]
         return super().get_permissions()
 
@@ -117,6 +125,35 @@ class InvoiceViewSet(CompanyModelViewSet):
         invoice = self.get_object()
         try:
             invoice = cancel_invoice(invoice, user=request.user)
+        except InvoicePostingError as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(InvoiceSerializer(invoice, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='mark_submitted')
+    def mark_submitted(self, request, pk=None):
+        invoice = self.get_object()
+        try:
+            invoice = mark_sri_submitted(invoice, user=request.user)
+        except InvoicePostingError as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(InvoiceSerializer(invoice, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='mark_authorized')
+    def mark_authorized(self, request, pk=None):
+        invoice = self.get_object()
+        authorization_number = request.data.get('authorization_number', '').strip()
+        try:
+            invoice = mark_sri_authorized(invoice, authorization_number, user=request.user)
+        except InvoicePostingError as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(InvoiceSerializer(invoice, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='mark_rejected')
+    def mark_rejected(self, request, pk=None):
+        invoice = self.get_object()
+        rejection_reason = request.data.get('rejection_reason', '').strip()
+        try:
+            invoice = mark_sri_rejected(invoice, rejection_reason, user=request.user)
         except InvoicePostingError as e:
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(InvoiceSerializer(invoice, context={'request': request}).data)

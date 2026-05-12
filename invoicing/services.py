@@ -145,6 +145,93 @@ def pay_invoice(invoice, user=None):
     return invoice
 
 
+@transaction.atomic
+def mark_sri_submitted(invoice, user=None):
+    if invoice.status not in ('issued', 'paid'):
+        raise InvoicePostingError(
+            f"Cannot mark as submitted: invoice status is '{invoice.status}'."
+        )
+    try:
+        details = EcuadorianInvoiceDetails.objects.get(invoice=invoice)
+    except EcuadorianInvoiceDetails.DoesNotExist:
+        raise InvoicePostingError("SRI details not found for this invoice.")
+    if details.sri_status not in ('pending', 'rejected'):
+        raise InvoicePostingError(
+            f"Cannot mark as submitted: current SRI status is '{details.sri_status}'."
+        )
+    details.sri_status = 'submitted'
+    details.submitted_at = timezone.now()
+    if details.rejection_reason:
+        details.rejection_reason = ''
+    details.save(update_fields=['sri_status', 'submitted_at', 'rejection_reason'])
+    if user is not None:
+        from core.audit import log_action
+        log_action(user, 'invoice.sri_submitted', invoice)
+    return invoice
+
+
+@transaction.atomic
+def mark_sri_authorized(invoice, authorization_number, user=None):
+    if invoice.status not in ('issued', 'paid'):
+        raise InvoicePostingError(
+            f"Cannot mark as authorized: invoice status is '{invoice.status}'."
+        )
+    try:
+        details = EcuadorianInvoiceDetails.objects.get(invoice=invoice)
+    except EcuadorianInvoiceDetails.DoesNotExist:
+        raise InvoicePostingError("SRI details not found for this invoice.")
+    if details.sri_status != 'submitted':
+        raise InvoicePostingError(
+            f"Cannot mark as authorized: current SRI status is '{details.sri_status}'."
+        )
+    if not authorization_number or not (
+        len(authorization_number) == 49 and authorization_number.isdigit()
+    ):
+        raise InvoicePostingError(
+            "authorization_number must be exactly 49 numeric digits."
+        )
+    details.sri_status = 'authorized'
+    details.sri_authorization_number = authorization_number
+    details.sri_authorization_date = timezone.now()
+    details.save(update_fields=[
+        'sri_status', 'sri_authorization_number', 'sri_authorization_date',
+    ])
+    if user is not None:
+        from core.audit import log_action
+        log_action(user, 'invoice.sri_authorized', invoice)
+    return invoice
+
+
+@transaction.atomic
+def mark_sri_rejected(invoice, rejection_reason, user=None):
+    if invoice.status not in ('issued', 'paid'):
+        raise InvoicePostingError(
+            f"Cannot mark as rejected: invoice status is '{invoice.status}'."
+        )
+    try:
+        details = EcuadorianInvoiceDetails.objects.get(invoice=invoice)
+    except EcuadorianInvoiceDetails.DoesNotExist:
+        raise InvoicePostingError("SRI details not found for this invoice.")
+    if details.sri_status != 'submitted':
+        raise InvoicePostingError(
+            f"Cannot mark as rejected: current SRI status is '{details.sri_status}'."
+        )
+    if not rejection_reason or not rejection_reason.strip():
+        raise InvoicePostingError("rejection_reason must not be empty.")
+    details.sri_status = 'rejected'
+    details.rejection_reason = rejection_reason.strip()
+    details.sri_authorization_number = None
+    details.sri_authorization_date = None
+    details.save(update_fields=[
+        'sri_status', 'rejection_reason',
+        'sri_authorization_number', 'sri_authorization_date',
+    ])
+    if user is not None:
+        from core.audit import log_action
+        log_action(user, 'invoice.sri_rejected', invoice)
+    return invoice
+
+
 def cancel_invoice(invoice, user=None):
     with transaction.atomic():
         if invoice.status == 'cancelled':

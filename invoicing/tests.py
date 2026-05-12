@@ -1712,3 +1712,261 @@ class XmlDownloadEndpointTests(TestCase):
             resp = self.api.get(self._url(self.issued.id))
         self.assertEqual(resp.status_code, 400)
         self.assertIn("error", resp.json())
+
+
+# ── T-09F: Manual SRI Authorization Tracking tests ───────────────────────────
+
+class SRITrackingTests(TestCase):
+    """
+    Tests for mark_submitted / mark_authorized / mark_rejected endpoints
+    and the SRI tracking fields on EcuadorianInvoiceDetails.
+    """
+
+    def setUp(self):
+        self.company = Company.objects.create(
+            name="Test Company SA",
+            ruc="1790012345001",
+            address="Av. Test 123, Quito",
+            tax_rate=Decimal("15.00"),
+        )
+        seed_accounts(self.company)
+        self.user = make_user(self.company, "sriuser", role="staff")
+        self.api = auth_client(self.user)
+
+        self.client_obj = make_client(self.company)
+        self.product = make_product(self.company)
+
+        # Create and issue a draft invoice via post_invoice_transaction
+        draft = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            date=datetime.date(2026, 1, 15),
+        )
+        InvoiceLine.objects.create(
+            invoice=draft,
+            product=self.product,
+            quantity=2,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("20.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        self.invoice = post_invoice_transaction(draft.id, user=self.user)
+        self.details = EcuadorianInvoiceDetails.objects.get(invoice=self.invoice)
+
+    def _url(self, action, invoice=None):
+        inv = invoice or self.invoice
+        return f"/api/invoices/{inv.id}/{action}/"
+
+    def _post(self, action, data=None, invoice=None):
+        return self.api.post(self._url(action, invoice=invoice), data or {}, format='json')
+
+    def _set_sri_status(self, status_value):
+        self.details.sri_status = status_value
+        self.details.save(update_fields=['sri_status'])
+
+    # ── Model default ────────────────────────────────────────────────────────
+
+    def test_new_issued_invoice_has_sri_status_pending(self):
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'pending')
+
+    # ── mark_submitted ───────────────────────────────────────────────────────
+
+    def test_mark_submitted_from_pending_succeeds(self):
+        resp = self._post('mark_submitted')
+        self.assertEqual(resp.status_code, 200)
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'submitted')
+        self.assertIsNotNone(self.details.submitted_at)
+
+    def test_mark_submitted_from_rejected_succeeds(self):
+        self._set_sri_status('rejected')
+        resp = self._post('mark_submitted')
+        self.assertEqual(resp.status_code, 200)
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'submitted')
+
+    def test_mark_submitted_from_authorized_returns_400(self):
+        self._set_sri_status('authorized')
+        resp = self._post('mark_submitted')
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_submitted_from_submitted_returns_400(self):
+        self._set_sri_status('submitted')
+        resp = self._post('mark_submitted')
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_submitted_draft_invoice_returns_400(self):
+        draft = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            date=datetime.date(2026, 1, 15),
+            status='draft',
+        )
+        EcuadorianInvoiceDetails.objects.create(
+            invoice=draft,
+            access_key='5' * 49,
+            environment='PRUEBAS',
+            emission_type='1',
+            establishment='001',
+            emission_point='001',
+            document_type='01',
+        )
+        resp = self._post('mark_submitted', invoice=draft)
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_submitted_cross_company_returns_404(self):
+        other_co = Company.objects.create(
+            name="Other Co", ruc="9990000000001", tax_rate=Decimal("15.00"),
+        )
+        other_inv = Invoice.objects.create(
+            company=other_co, date=datetime.date(2026, 1, 15),
+            status='issued', sequential=1,
+            subtotal=Decimal("0.00"), subtotal_standard=Decimal("0.00"),
+            subtotal_zero=Decimal("0.00"), subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"), tax_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+        resp = self._post('mark_submitted', invoice=other_inv)
+        self.assertEqual(resp.status_code, 404)
+
+    def test_mark_submitted_creates_audit_log(self):
+        self._post('mark_submitted')
+        self.assertTrue(
+            AuditLog.objects.filter(action='invoice.sri_submitted').exists()
+        )
+
+    # ── mark_authorized ──────────────────────────────────────────────────────
+
+    def test_mark_authorized_from_submitted_succeeds(self):
+        self._set_sri_status('submitted')
+        auth_num = '9' * 49
+        resp = self._post('mark_authorized', {'authorization_number': auth_num})
+        self.assertEqual(resp.status_code, 200)
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'authorized')
+        self.assertEqual(self.details.sri_authorization_number, auth_num)
+        self.assertIsNotNone(self.details.sri_authorization_date)
+
+    def test_mark_authorized_missing_number_returns_400(self):
+        self._set_sri_status('submitted')
+        resp = self._post('mark_authorized', {'authorization_number': ''})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_authorized_invalid_number_format_returns_400(self):
+        self._set_sri_status('submitted')
+        resp = self._post('mark_authorized', {'authorization_number': 'not-49-digits'})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_authorized_from_pending_returns_400(self):
+        resp = self._post('mark_authorized', {'authorization_number': '9' * 49})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_authorized_cross_company_returns_404(self):
+        other_co = Company.objects.create(
+            name="Other Co2", ruc="9990000000002", tax_rate=Decimal("15.00"),
+        )
+        other_inv = Invoice.objects.create(
+            company=other_co, date=datetime.date(2026, 1, 15),
+            status='issued', sequential=1,
+            subtotal=Decimal("0.00"), subtotal_standard=Decimal("0.00"),
+            subtotal_zero=Decimal("0.00"), subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"), tax_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+        resp = self._post('mark_authorized', {'authorization_number': '9' * 49}, invoice=other_inv)
+        self.assertEqual(resp.status_code, 404)
+
+    def test_mark_authorized_creates_audit_log(self):
+        self._set_sri_status('submitted')
+        self._post('mark_authorized', {'authorization_number': '9' * 49})
+        self.assertTrue(
+            AuditLog.objects.filter(action='invoice.sri_authorized').exists()
+        )
+
+    # ── mark_rejected ────────────────────────────────────────────────────────
+
+    def test_mark_rejected_from_submitted_succeeds(self):
+        self._set_sri_status('submitted')
+        resp = self._post('mark_rejected', {'rejection_reason': 'FECHA INVALIDA'})
+        self.assertEqual(resp.status_code, 200)
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'rejected')
+        self.assertEqual(self.details.rejection_reason, 'FECHA INVALIDA')
+
+    def test_mark_rejected_missing_reason_returns_400(self):
+        self._set_sri_status('submitted')
+        resp = self._post('mark_rejected', {'rejection_reason': ''})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_rejected_from_pending_returns_400(self):
+        resp = self._post('mark_rejected', {'rejection_reason': 'some error'})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_mark_rejected_cross_company_returns_404(self):
+        other_co = Company.objects.create(
+            name="Other Co3", ruc="9990000000003", tax_rate=Decimal("15.00"),
+        )
+        other_inv = Invoice.objects.create(
+            company=other_co, date=datetime.date(2026, 1, 15),
+            status='issued', sequential=1,
+            subtotal=Decimal("0.00"), subtotal_standard=Decimal("0.00"),
+            subtotal_zero=Decimal("0.00"), subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"), tax_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+        resp = self._post('mark_rejected', {'rejection_reason': 'err'}, invoice=other_inv)
+        self.assertEqual(resp.status_code, 404)
+
+    def test_mark_rejected_creates_audit_log(self):
+        self._set_sri_status('submitted')
+        self._post('mark_rejected', {'rejection_reason': 'ERROR DE VALIDACION'})
+        self.assertTrue(
+            AuditLog.objects.filter(action='invoice.sri_rejected').exists()
+        )
+
+    # ── Retry flow ───────────────────────────────────────────────────────────
+
+    def test_retry_flow_rejected_to_submitted_to_authorized(self):
+        # issue → submit → reject → submit (retry) → authorize
+        resp = self._post('mark_submitted')
+        self.assertEqual(resp.status_code, 200)
+
+        resp = self._post('mark_rejected', {'rejection_reason': 'RUC INVALIDO'})
+        self.assertEqual(resp.status_code, 200)
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'rejected')
+
+        resp = self._post('mark_submitted')
+        self.assertEqual(resp.status_code, 200)
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'submitted')
+
+        auth_num = '1' * 49
+        resp = self._post('mark_authorized', {'authorization_number': auth_num})
+        self.assertEqual(resp.status_code, 200)
+        self.details.refresh_from_db()
+        self.assertEqual(self.details.sri_status, 'authorized')
+        self.assertEqual(self.details.sri_authorization_number, auth_num)
+
+    # ── Serializer ───────────────────────────────────────────────────────────
+
+    def test_invoice_serializer_exposes_sri_details_block(self):
+        resp = self.api.get(f'/api/invoices/{self.invoice.id}/')
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertIn('sri_details', data)
+        self.assertIn('sri_status', data['sri_details'])
+        self.assertIn('access_key', data['sri_details'])
+
+    def test_invoice_list_serializer_exposes_sri_status(self):
+        resp = self.api.get('/api/invoices/')
+        self.assertEqual(resp.status_code, 200)
+        results = resp.json().get('results', resp.json())
+        invoice_data = next(
+            (item for item in results if item['id'] == self.invoice.id), None
+        )
+        self.assertIsNotNone(invoice_data)
+        self.assertIn('sri_status', invoice_data)

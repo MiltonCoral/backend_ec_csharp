@@ -3,8 +3,22 @@ from decimal import Decimal
 from django.utils import timezone
 from rest_framework import serializers
 
-from .models import Invoice, InvoiceLine
+from .models import EcuadorianInvoiceDetails, Invoice, InvoiceLine
 from .utils import calculate_invoice_totals, calculate_line
+
+
+class SRIDetailsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = EcuadorianInvoiceDetails
+        fields = [
+            'sri_status',
+            'access_key',
+            'submitted_at',
+            'sri_authorization_number',
+            'sri_authorization_date',
+            'rejection_reason',
+        ]
+        read_only_fields = fields
 
 
 class InvoiceLineSerializer(serializers.ModelSerializer):
@@ -35,16 +49,22 @@ class InvoiceLineSerializer(serializers.ModelSerializer):
 class InvoiceListSerializer(serializers.ModelSerializer):
     invoice_number = serializers.ReadOnlyField()
     client_name = serializers.SerializerMethodField()
+    sri_status = serializers.SerializerMethodField()
 
     class Meta:
         model = Invoice
         fields = [
             'id', 'invoice_number', 'client_name', 'date', 'status',
             'subtotal', 'tax_amount', 'total_amount', 'created_at',
+            'sri_status',
         ]
 
     def get_client_name(self, obj):
         return obj.client.name if obj.client else None
+
+    def get_sri_status(self, obj):
+        details = getattr(obj, 'ecuadorianinvoicedetails', None)
+        return details.sri_status if details else None
 
 
 class InvoiceSerializer(serializers.ModelSerializer):
@@ -54,6 +74,7 @@ class InvoiceSerializer(serializers.ModelSerializer):
     discount_rate = serializers.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal('0.00'), required=False
     )
+    sri_details = SRIDetailsSerializer(source='ecuadorianinvoicedetails', read_only=True)
 
     class Meta:
         model = Invoice
@@ -65,6 +86,7 @@ class InvoiceSerializer(serializers.ModelSerializer):
             'discount_rate', 'discount_amount',
             'tax_amount', 'total_amount',
             'issued_at', 'paid_at', 'created_at', 'updated_at', 'lines',
+            'sri_details',
         ]
         read_only_fields = [
             'sequential', 'subtotal', 'subtotal_standard', 'subtotal_zero', 'subtotal_exempt',

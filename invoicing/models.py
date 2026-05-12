@@ -56,8 +56,14 @@ class Invoice(models.Model):
         return f"Invoice {self.invoice_number}"
 
 
-# DO NOT TOUCH — out of scope for MVP
 class EcuadorianInvoiceDetails(models.Model):
+    SRI_STATUS_CHOICES = [
+        ('pending',    'Pendiente'),
+        ('submitted',  'Enviado al SRI'),
+        ('authorized', 'Autorizado'),
+        ('rejected',   'Rechazado'),
+    ]
+
     invoice = models.OneToOneField(Invoice, on_delete=models.CASCADE, primary_key=True)
     access_key = models.CharField(max_length=49, unique=True, help_text="Clave de Acceso.")
     sri_authorization_number = models.CharField(max_length=49, blank=True, null=True, help_text="Número de autorización del SRI.")
@@ -68,6 +74,9 @@ class EcuadorianInvoiceDetails(models.Model):
     emission_point = models.CharField(max_length=3, help_text="Código de punto de emisión.")
     document_type = models.CharField(max_length=2, default='01', help_text="Tipo de documento (factura).")
     numeric_code = models.CharField(max_length=8, blank=True, default='', help_text="Código numérico aleatorio (8 dígitos) para la claveAcceso.")
+    sri_status = models.CharField(max_length=20, choices=SRI_STATUS_CHOICES, default='pending')
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True, default='')
 
     def __str__(self):
         return f"SRI details for Invoice {self.invoice.invoice_number}"
