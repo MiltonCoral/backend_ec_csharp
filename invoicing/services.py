@@ -7,8 +7,8 @@ from django.utils import timezone
 from accounting.models import Account, JournalEntry, JournalEntryLine
 from core.models import Company
 from inventory.models import InventoryMovement
-from .models import Invoice
-from .utils import calculate_invoice_totals
+from .models import EcuadorianInvoiceDetails, Invoice
+from .utils import calculate_invoice_totals, generate_access_key
 
 
 class InvoicePostingError(Exception):
@@ -63,6 +63,30 @@ def post_invoice_transaction(invoice_id, user=None):
         'sequential', 'subtotal', 'subtotal_standard', 'subtotal_zero', 'subtotal_exempt',
         'discount_amount', 'tax_amount', 'total_amount', 'status', 'issued_at',
     ])
+
+    # Auto-create EcuadorianInvoiceDetails and generate claveAcceso (PRUEBAS environment).
+    # PRODUCCION requires a company compliance profile — deferred to post-MVP.
+    _env = "PRUEBAS"
+    _sri, _created = EcuadorianInvoiceDetails.objects.get_or_create(
+        invoice=invoice,
+        defaults={
+            "access_key": "",
+            "environment": _env,
+            "emission_type": "1",
+            "establishment": invoice.establishment,
+            "emission_point": invoice.emission_point,
+            "document_type": "01",
+            "numeric_code": "",
+        },
+    )
+    _valid_key = (
+        _sri.access_key
+        and len(_sri.access_key) == 49
+        and _sri.access_key.isdigit()
+    )
+    if not _valid_key:
+        _sri.access_key = generate_access_key(invoice, _sri)
+        _sri.save(update_fields=["access_key", "numeric_code"])
 
     # Inventory movements and stock decrement (physical products only)
     for line in lines:

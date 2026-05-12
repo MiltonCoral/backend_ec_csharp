@@ -692,6 +692,19 @@ class QuickInvoiceTests(TestCase):
         res = self.c_admin.post('/api/invoices/quick/', payload, format='json')
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
 
+    def test_quick_invoice_cross_company_product_returns_400_opaque(self):
+        """R-15: cross-company product ID must return 400 without revealing cross-tenant membership."""
+        other_co = make_company('9990000000099', 'OtherCo')
+        other_product = make_product(other_co, price='10.00', cost='5.00', stock=10)
+        payload = self._payload(lines=[{'product': other_product.id, 'quantity': 1}])
+        res = self.c_admin.post('/api/invoices/quick/', payload, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        # Must not reveal cross-tenant membership in response body
+        response_text = str(res.data)
+        self.assertNotIn('pertenece', response_text)
+        self.assertNotIn('another company', response_text.lower())
+        self.assertNotIn('other', response_text.lower())
+
 
 # ── T-09B: XML Generator Tests ───────────────────────────────────────────────
 

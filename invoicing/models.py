@@ -67,6 +67,7 @@ class EcuadorianInvoiceDetails(models.Model):
     establishment = models.CharField(max_length=3, help_text="Código de establecimiento.")
     emission_point = models.CharField(max_length=3, help_text="Código de punto de emisión.")
     document_type = models.CharField(max_length=2, default='01', help_text="Tipo de documento (factura).")
+    numeric_code = models.CharField(max_length=8, blank=True, default='', help_text="Código numérico aleatorio (8 dígitos) para la claveAcceso.")
 
     def __str__(self):
         return f"SRI details for Invoice {self.invoice.invoice_number}"

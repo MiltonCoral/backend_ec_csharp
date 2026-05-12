@@ -22,7 +22,7 @@ from .utils import calculate_invoice_totals, calculate_line
 # ── Quick invoice serializers ─────────────────────────────────────────────────
 
 class QuickInvoiceLineSerializer(drf_serializers.Serializer):
-    product = drf_serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    product = drf_serializers.PrimaryKeyRelatedField(queryset=Product.objects.none())
     quantity = drf_serializers.IntegerField(min_value=1)
     unit_price = drf_serializers.DecimalField(
         max_digits=10, decimal_places=2, required=False, allow_null=True,
@@ -30,6 +30,13 @@ class QuickInvoiceLineSerializer(drf_serializers.Serializer):
     discount_rate = drf_serializers.DecimalField(
         max_digits=5, decimal_places=2, required=False, default=Decimal('0.00'),
     )
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        if request and request.user and request.user.is_authenticated:
+            fields['product'].queryset = Product.objects.filter(company=request.user.company)
+        return fields
 
 
 class QuickInvoiceSerializer(drf_serializers.Serializer):
@@ -154,7 +161,7 @@ class InvoiceViewSet(CompanyModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='quick', permission_classes=[IsAdminOrStaff])
     def quick(self, request):
-        serializer = QuickInvoiceSerializer(data=request.data)
+        serializer = QuickInvoiceSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         company = request.user.company
@@ -176,7 +183,7 @@ class InvoiceViewSet(CompanyModelViewSet):
                 for line_data in data['lines']:
                     if line_data['product'].company_id != company.id:
                         return Response(
-                            {'lines': ['Producto no pertenece a esta empresa.']},
+                            {'lines': ['Producto no encontrado.']},
                             status=status.HTTP_400_BAD_REQUEST,
                         )
 
