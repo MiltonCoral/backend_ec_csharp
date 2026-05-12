@@ -13,7 +13,7 @@ from users.models import CustomUser
 
 from .models import EcuadorianInvoiceDetails, Invoice, InvoiceLine
 from .services import InvoicePostingError, post_invoice_transaction
-from .utils import calculate_invoice_totals
+from .utils import calculate_invoice_totals, generate_access_key, generate_numeric_code, _modulo11
 
 
 # ── Fixture helpers ───────────────────────────────────────────────────────────
@@ -1162,9 +1162,9 @@ class XmlGeneratorTests(TestCase):
         # since it is optional (minOccurs="0") and unsigned XML omits it.
         try:
             xml_doc = lxml_etree.fromstring(xml_str.encode("utf-8"))
-            # Load XSD — suppress xmldsig import error by providing a resolver
-            with open(xsd_path, "rb") as f:
-                xsd_doc = lxml_etree.parse(f)
+            # Pass path string (not file object) so lxml resolves the relative
+            # xmldsig-core-schema.xsd import using the XSD's directory as base URI.
+            xsd_doc = lxml_etree.parse(xsd_path)
             schema = lxml_etree.XMLSchema(xsd_doc)
             errors = []
             schema.validate(xml_doc)
@@ -1178,3 +1178,524 @@ class XmlGeneratorTests(TestCase):
         except lxml_etree.XMLSchemaParseError as e:
             # XSD itself couldn't be loaded (e.g., missing xmldsig import)
             self.skipTest(f"XSD could not be loaded (xmldsig dependency missing): {e}")
+
+
+# ── T-09C: claveAcceso generator tests ───────────────────────────────────────
+
+class AccessKeyGeneratorTests(TestCase):
+    """
+    Tests for _modulo11, generate_numeric_code, generate_access_key, and
+    the integration with post_invoice_transaction (auto-create SRI details).
+    """
+
+    def setUp(self):
+        # Company with a valid 13-digit RUC
+        self.company = Company.objects.create(
+            name="Test Company SA",
+            ruc="1790012345001",
+            address="Av. Test 123, Quito",
+            tax_rate=Decimal("15.00"),
+        )
+        seed_accounts(self.company)
+
+        self.client_obj = Client.objects.create(
+            company=self.company,
+            name="Test Client",
+            identifier_type="ruc",
+            identifier_number="0992345678001",
+        )
+        self.product = Product.objects.create(
+            company=self.company,
+            name="Widget",
+            sku="SKU-001",
+            tax_type="standard",
+            price=Decimal("10.00"),
+            cost=Decimal("5.00"),
+            stock_quantity=100,
+        )
+        # Invoice for pure unit tests — sequential=99 to avoid collision with
+        # integration tests that call post_invoice_transaction (which uses sequential=1, 2, ...).
+        self.invoice = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=99,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        InvoiceLine.objects.create(
+            invoice=self.invoice,
+            product=self.product,
+            quantity=10,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        # EcuadorianInvoiceDetails for pure unit tests — access_key is a dummy 49-digit string
+        self.sri_details = EcuadorianInvoiceDetails.objects.create(
+            invoice=self.invoice,
+            access_key="1" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+            numeric_code="",
+        )
+
+    # ── _modulo11 unit tests ──────────────────────────────────────────────────
+
+    def test_modulo11_known_example(self):
+        """
+        _modulo11 with a known 48-digit input must return a single digit character.
+        We also verify the round-trip: appending the digit to the prefix and re-running
+        modulo-11 over the first 48 chars yields the same digit (determinism check).
+        """
+        digits = "0" * 40 + "41261533"
+        result = _modulo11(digits)
+        self.assertTrue(result.isdigit(), f"Check digit must be a digit, got: {result!r}")
+        self.assertEqual(len(result), 1)
+        # Determinism: calling again with the same input must return the same value
+        self.assertEqual(_modulo11(digits), result)
+
+    def test_modulo11_result_11_returns_0(self):
+        """
+        All-zeros 48-digit string: sum=0, 0%11=0, 11-0=11 → special case → '0'.
+        """
+        digits = "0" * 48
+        result = _modulo11(digits)
+        self.assertEqual(result, "0")
+
+    def test_modulo11_result_10_returns_1(self):
+        """
+        Position 47 (rightmost) has weight 2. digit=6 → 6*2=12, 12%11=1, 11-1=10 → '1'.
+        """
+        digits = "0" * 47 + "6"
+        result = _modulo11(digits)
+        self.assertEqual(result, "1")
+
+    def test_modulo11_rejects_wrong_length(self):
+        with self.assertRaises(ValueError):
+            _modulo11("123456")
+
+    def test_modulo11_rejects_non_digits(self):
+        with self.assertRaises(ValueError):
+            _modulo11("a" * 48)
+
+    # ── generate_numeric_code unit tests ─────────────────────────────────────
+
+    def test_generate_numeric_code_is_8_digits(self):
+        code = generate_numeric_code()
+        self.assertEqual(len(code), 8)
+        self.assertTrue(code.isdigit())
+
+    def test_generate_numeric_code_is_string(self):
+        self.assertIsInstance(generate_numeric_code(), str)
+
+    # ── generate_access_key unit tests ───────────────────────────────────────
+
+    def test_generate_access_key_length(self):
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(len(key), 49)
+
+    def test_generate_access_key_all_digits(self):
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertTrue(key.isdigit(), f"claveAcceso must be all digits, got: {key!r}")
+
+    def test_generate_access_key_fecha_emision(self):
+        """Positions 0-7: ddmmYYYY from invoice.date."""
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key[0:8], self.invoice.date.strftime("%d%m%Y"))
+
+    def test_generate_access_key_tipo_comprobante(self):
+        """Positions 8-9: '01' for factura."""
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key[8:10], "01")
+
+    def test_generate_access_key_ruc(self):
+        """Positions 10-22: company RUC (13 digits)."""
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key[10:23], self.company.ruc)
+
+    def test_generate_access_key_ambiente_pruebas(self):
+        """Position 23: '1' for PRUEBAS environment."""
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key[23], "1")
+
+    def test_generate_access_key_ambiente_produccion(self):
+        """Position 23: '2' for PRODUCCION environment."""
+        self.sri_details.environment = "PRODUCCION"
+        self.sri_details.save()
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key[23], "2")
+
+    def test_generate_access_key_serie(self):
+        """Positions 24-29: establishment(3) + emission_point(3) = '001001'."""
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key[24:30], "001001")
+
+    def test_generate_access_key_secuencial(self):
+        """Positions 30-38: sequential zero-padded to 9 digits."""
+        key = generate_access_key(self.invoice, self.sri_details)
+        expected = str(self.invoice.sequential).zfill(9)
+        self.assertEqual(key[30:39], expected)
+        # Also verify a specific known value: set sequential=1 on a local invoice
+        self.invoice.sequential = 1
+        key2 = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key2[30:39], "000000001")
+
+    def test_generate_access_key_check_digit_valid(self):
+        """Position 48: the modulo-11 check digit computed over positions 0-47."""
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(_modulo11(key[:48]), key[48])
+
+    def test_generate_access_key_stores_numeric_code(self):
+        """When numeric_code is empty, generate_access_key assigns an 8-digit code."""
+        self.sri_details.numeric_code = ""
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(len(self.sri_details.numeric_code), 8)
+        self.assertTrue(self.sri_details.numeric_code.isdigit())
+        # The stored code must appear in positions 39-47 of the key
+        self.assertEqual(key[39:47], self.sri_details.numeric_code)
+
+    def test_generate_access_key_reuses_stored_numeric_code(self):
+        """When numeric_code is already 8 digits, it is reused verbatim."""
+        self.sri_details.numeric_code = "12345678"
+        key = generate_access_key(self.invoice, self.sri_details)
+        self.assertEqual(key[39:47], "12345678")
+
+    def test_generate_access_key_invalid_ruc_raises(self):
+        """Company with non-13-digit RUC raises ValueError."""
+        self.company.ruc = "123"
+        with self.assertRaises(ValueError):
+            generate_access_key(self.invoice, self.sri_details)
+
+    def test_generate_access_key_invalid_environment_raises(self):
+        """Unknown environment string raises ValueError."""
+        self.sri_details.environment = "SANDBOX"
+        with self.assertRaises(ValueError):
+            generate_access_key(self.invoice, self.sri_details)
+
+    # ── post_invoice_transaction integration tests ────────────────────────────
+
+    def _make_draft(self):
+        """Create a fresh draft invoice (no EcuadorianInvoiceDetails) for integration tests."""
+        draft = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="draft",
+            date=datetime.date(2026, 1, 15),
+            sequential=0,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        InvoiceLine.objects.create(
+            invoice=draft,
+            product=self.product,
+            quantity=5,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("50.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+            cost_at_time_of_sale=Decimal("5.00"),
+        )
+        return draft
+
+    def test_post_invoice_creates_sri_details(self):
+        """post_invoice_transaction must auto-create EcuadorianInvoiceDetails."""
+        draft = self._make_draft()
+        # Confirm no SRI details before posting
+        self.assertFalse(EcuadorianInvoiceDetails.objects.filter(invoice=draft).exists())
+        post_invoice_transaction(draft.id)
+        self.assertTrue(EcuadorianInvoiceDetails.objects.filter(invoice=draft).exists())
+
+    def test_post_invoice_access_key_is_49_digits(self):
+        """After post_invoice_transaction, access_key is exactly 49 numeric digits."""
+        draft = self._make_draft()
+        post_invoice_transaction(draft.id)
+        details = EcuadorianInvoiceDetails.objects.get(invoice=draft)
+        self.assertEqual(len(details.access_key), 49)
+        self.assertTrue(details.access_key.isdigit())
+
+    def test_post_invoice_does_not_overwrite_existing_key(self):
+        """
+        If a valid 49-digit access_key already exists, post_invoice_transaction
+        must not overwrite it.
+        """
+        draft = self._make_draft()
+        # Use '2'*49 to avoid unique constraint collision with setUp's sri_details ('1'*49)
+        valid_key = "2" * 49
+        EcuadorianInvoiceDetails.objects.create(
+            invoice=draft,
+            access_key=valid_key,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+            numeric_code="12345678",
+        )
+        post_invoice_transaction(draft.id)
+        details = EcuadorianInvoiceDetails.objects.get(invoice=draft)
+        self.assertEqual(details.access_key, valid_key)
+
+    def test_xml_generates_after_auto_created_details(self):
+        """
+        After post_invoice_transaction auto-creates SRI details,
+        generate_sri_xml must succeed and return a non-empty string.
+        """
+        from .xml_generator import generate_sri_xml
+        draft = self._make_draft()
+        issued = post_invoice_transaction(draft.id)
+        xml_str = generate_sri_xml(issued.id)
+        self.assertIsNotNone(xml_str)
+        self.assertIsInstance(xml_str, str)
+        self.assertGreater(len(xml_str), 0)
+        # The generated access_key must appear in the XML
+        details = EcuadorianInvoiceDetails.objects.get(invoice=issued)
+        self.assertIn(details.access_key, xml_str)
+
+
+# ── XML download endpoint tests ───────────────────────────────────────────────
+
+class XmlDownloadEndpointTests(TestCase):
+    """
+    Tests for GET /api/invoices/<id>/xml/
+    Covers: auth, tenant isolation, status guard, response headers, encoding.
+    """
+
+    def setUp(self):
+        self.company = Company.objects.create(
+            name="Test Company SA",
+            ruc="1790012345001",
+            address="Av. Test 123, Quito",
+            tax_rate=Decimal("15.00"),
+        )
+        seed_accounts(self.company)
+        self.user = make_user(self.company, "xmluser", role="staff")
+        self.api = auth_client(self.user)
+
+        self.client_obj = make_client(self.company)
+        self.product = make_product(self.company)
+
+        # Issued invoice with SRI details
+        self.issued = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=1,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        InvoiceLine.objects.create(
+            invoice=self.issued,
+            product=self.product,
+            quantity=10,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        EcuadorianInvoiceDetails.objects.create(
+            invoice=self.issued,
+            access_key="1" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+        )
+
+    def _url(self, invoice_id):
+        return f"/api/invoices/{invoice_id}/xml/"
+
+    # --- Auth ---
+
+    def test_unauthenticated_returns_401(self):
+        c = APIClient()
+        resp = c.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 401)
+
+    # --- Tenant isolation ---
+
+    def test_cross_company_invoice_returns_404(self):
+        other_company = Company.objects.create(
+            name="Other Co",
+            ruc="9990000000001",
+            tax_rate=Decimal("15.00"),
+        )
+        other_invoice = Invoice.objects.create(
+            company=other_company,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=1,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        resp = self.api.get(self._url(other_invoice.id))
+        self.assertEqual(resp.status_code, 404)
+
+    # --- Status guard ---
+
+    def test_draft_invoice_returns_400(self):
+        draft = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="draft",
+            date=datetime.date(2026, 1, 15),
+            sequential=2,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("0.00"),
+            subtotal_standard=Decimal("0.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+        resp = self.api.get(self._url(draft.id))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("error", resp.json())
+
+    def test_cancelled_invoice_returns_400(self):
+        cancelled = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="cancelled",
+            date=datetime.date(2026, 1, 15),
+            sequential=3,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("0.00"),
+            subtotal_standard=Decimal("0.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+        resp = self.api.get(self._url(cancelled.id))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("error", resp.json())
+
+    # --- Happy path ---
+
+    def test_issued_invoice_returns_200_xml(self):
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"<factura", resp.content)
+
+    def test_paid_invoice_returns_200_xml(self):
+        paid = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="paid",
+            date=datetime.date(2026, 1, 15),
+            sequential=4,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        InvoiceLine.objects.create(
+            invoice=paid,
+            product=self.product,
+            quantity=5,
+            unit_price=Decimal("20.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        EcuadorianInvoiceDetails.objects.create(
+            invoice=paid,
+            access_key="3" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+        )
+        resp = self.api.get(self._url(paid.id))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"<factura", resp.content)
+
+    # --- Response headers ---
+
+    def test_content_type_is_xml(self):
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("application/xml", resp.get("Content-Type", ""))
+
+    def test_content_disposition_filename(self):
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        disposition = resp.get("Content-Disposition", "")
+        # Invoice number: 001-001-000000001
+        self.assertIn("001-001-000000001.xml", disposition)
+        self.assertIn("attachment", disposition)
+
+    # --- Error handling ---
+
+    def test_valueerror_from_generator_returns_400(self):
+        # Remove SRI details to force ValueError from _validate()
+        from .models import EcuadorianInvoiceDetails
+        EcuadorianInvoiceDetails.objects.filter(invoice=self.issued).delete()
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("error", resp.json())
+
+    def test_invoice_does_not_exist_from_generator_returns_400(self):
+        # L-03: generator raises Invoice.DoesNotExist (race: invoice deleted after get_object)
+        from unittest.mock import patch
+        with patch('invoicing.xml_generator.generate_sri_xml', side_effect=Invoice.DoesNotExist):
+            resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("error", resp.json())

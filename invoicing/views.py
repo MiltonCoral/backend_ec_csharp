@@ -126,6 +126,32 @@ class InvoiceViewSet(CompanyModelViewSet):
         )
         return response
 
+    @action(detail=True, methods=['get'], url_path='xml')
+    def xml(self, request, pk=None):
+        invoice = self.get_object()
+        if invoice.status not in ('issued', 'paid'):
+            return Response(
+                {'error': 'XML only available for issued or paid invoices.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        from django.http import HttpResponse
+        from .xml_generator import generate_sri_xml
+        try:
+            xml_str = generate_sri_xml(invoice.id)
+        except (ValueError, Invoice.DoesNotExist) as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        # M-02: strip header-injection characters from filename
+        raw_name = f"{invoice.invoice_number}.xml"
+        filename = raw_name.replace('\r', '').replace('\n', '').replace('"', '')
+        response = HttpResponse(
+            xml_str.encode('utf-8'),
+            content_type='application/xml; charset=utf-8',
+        )
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        from core.audit import log_action
+        log_action(request.user, 'invoice.xml_downloaded', invoice)
+        return response
+
     @action(detail=False, methods=['post'], url_path='quick', permission_classes=[IsAdminOrStaff])
     def quick(self, request):
         serializer = QuickInvoiceSerializer(data=request.data)
