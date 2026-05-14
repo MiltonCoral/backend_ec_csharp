@@ -158,16 +158,27 @@ class InvoiceViewSet(CompanyModelViewSet):
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(InvoiceSerializer(invoice, context={'request': request}).data)
 
-    @action(detail=True, methods=['get'], url_path='pdf')
+    @action(detail=True, methods=['get'], url_path='pdf', permission_classes=[IsAdminOrStaff])
     def pdf(self, request, pk=None):
         invoice = self.get_object()
+        if invoice.status not in ('issued', 'paid'):
+            return Response(
+                {'error': 'PDF only available for issued or paid invoices.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         from documents.renderers.pdf import render_invoice_pdf
-        pdf_bytes = render_invoice_pdf(invoice)
+        try:
+            pdf_bytes = render_invoice_pdf(invoice)
+        except RuntimeError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         from django.http import HttpResponse
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
-        response['Content-Disposition'] = (
-            f'attachment; filename="factura_{invoice.invoice_number}.pdf"'
-        )
+        # M-02: strip header-injection characters from filename
+        raw_name = f"factura_{invoice.invoice_number}.pdf"
+        filename = raw_name.replace('\r', '').replace('\n', '').replace('"', '')
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        from core.audit import log_action
+        log_action(request.user, 'invoice.pdf_downloaded', invoice)
         return response
 
     @action(detail=True, methods=['get'], url_path='xml')

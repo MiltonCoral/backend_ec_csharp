@@ -1,9 +1,27 @@
+import logging
 from decimal import Decimal
 
 from django.template.loader import render_to_string
 
+try:
+    import weasyprint
+except OSError:
+    # WeasyPrint can raise OSError at import time if system fonts are missing.
+    # We re-raise at call time instead.
+    weasyprint = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
 
 def render_invoice_pdf(invoice):
+    if weasyprint is None:
+        raise RuntimeError("WeasyPrint unavailable — system dependencies missing.")
+    # Re-fetch to ensure company and client are loaded without N+1 queries
+    from invoicing.models import Invoice
+    invoice = Invoice.objects.select_related('company', 'client').prefetch_related(
+        'invoiceline_set__product'
+    ).get(pk=invoice.pk)
+
     invoice_lines = list(invoice.invoiceline_set.select_related('product').all())
     has_discount = any(line.discount_amount > 0 for line in invoice_lines)
 
@@ -46,10 +64,15 @@ def render_invoice_pdf(invoice):
         'status_label': status_label,
     }
 
+    try:
+        sri_details = invoice.ecuadorianinvoicedetails
+    except Exception:
+        sri_details = None
+    context['sri_details'] = sri_details
+
     html = render_to_string('documents/invoice.html', context)
 
     try:
-        import weasyprint
         return weasyprint.HTML(string=html).write_pdf()
     except OSError as e:
         logger.error(f'WeasyPrint OSError: {e}')

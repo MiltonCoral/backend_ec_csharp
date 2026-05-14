@@ -119,6 +119,8 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 COOKIE_SECURE = os.environ.get('COOKIE_SECURE', 'False').lower() == 'true'
 
+SECURE_CONTENT_TYPE_NOSNIFF = True
+
 INVITE_TOKEN_SECRET = os.environ.get('INVITE_TOKEN_SECRET', '')
 
 PASSWORD_RESET_TOKEN_SECRET = os.environ.get('PASSWORD_RESET_TOKEN_SECRET', '')

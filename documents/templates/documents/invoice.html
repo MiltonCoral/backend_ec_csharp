@@ -181,6 +181,18 @@
   <tr class="total-row"><td>TOTAL USD</td><td class="num">{{ invoice.total_amount }}</td></tr>
 </table>
 
+{% if sri_details %}
+<div style="margin-top:14px; border-top:1px solid #ccc; padding-top:8px; font-size:10px; color:#444;">
+  <strong>Datos Electrónicos SRI</strong><br>
+  Clave de Acceso: <span style="font-family:monospace; font-size:9px;">{{ sri_details.access_key }}</span><br>
+  Estado SRI: {{ sri_details.get_sri_status_display }}<br>
+  {% if sri_details.sri_authorization_number %}
+  Número de Autorización: <span style="font-family:monospace; font-size:9px;">{{ sri_details.sri_authorization_number }}</span><br>
+  Fecha de Autorización: {{ sri_details.sri_authorization_date|date:"d/m/Y H:i" }}<br>
+  {% endif %}
+</div>
+{% endif %}
+
 <div class="footer">
   Documento generado por ForgeFlow ERP &mdash; {{ invoice.date }}
   &nbsp;|&nbsp; {{ company.name }} &mdash; RUC {{ company.ruc }}

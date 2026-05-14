@@ -1970,3 +1970,305 @@ class SRITrackingTests(TestCase):
         )
         self.assertIsNotNone(invoice_data)
         self.assertIn('sri_status', invoice_data)
+
+
+# ── T-10: PDF Download Endpoint Hardening tests ───────────────────────────────
+
+from unittest.mock import patch, MagicMock
+
+
+class PdfDownloadEndpointTests(TestCase):
+    """
+    Tests for GET /api/invoices/<id>/pdf/
+    Covers: auth, tenant isolation, status guard, permission (IsAdminOrStaff),
+    response headers, filename sanitization, audit log, SRI context, WeasyPrint mock.
+    """
+
+    def setUp(self):
+        self.company = Company.objects.create(
+            name="Test Company SA",
+            ruc="1790012345001",
+            address="Av. Test 123, Quito",
+            tax_rate=Decimal("15.00"),
+        )
+        seed_accounts(self.company)
+        self.user = make_user(self.company, "pdfuser", role="staff")
+        self.api = auth_client(self.user)
+
+        self.client_obj = make_client(self.company)
+        self.product = make_product(self.company)
+
+        # Issued invoice with SRI details (mirrors XmlDownloadEndpointTests exactly)
+        self.issued = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=1,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        InvoiceLine.objects.create(
+            invoice=self.issued,
+            product=self.product,
+            quantity=10,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        self.sri_details = EcuadorianInvoiceDetails.objects.create(
+            invoice=self.issued,
+            access_key="1" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+        )
+
+        # Mock WeasyPrint so no real PDF rendering occurs in tests
+        self.pdf_patcher = patch('documents.renderers.pdf.weasyprint')
+        mock_wp = self.pdf_patcher.start()
+        mock_wp.HTML.return_value.write_pdf.return_value = b'%PDF-mock'
+        self.addCleanup(self.pdf_patcher.stop)
+
+    def _url(self, invoice_id):
+        return f"/api/invoices/{invoice_id}/pdf/"
+
+    # --- 1. Auth ---
+
+    def test_unauthenticated_returns_401(self):
+        c = APIClient()
+        resp = c.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 401)
+
+    # --- 2. Tenant isolation ---
+
+    def test_cross_company_invoice_returns_404(self):
+        other_company = Company.objects.create(
+            name="Other Co",
+            ruc="9990000000001",
+            tax_rate=Decimal("15.00"),
+        )
+        other_invoice = Invoice.objects.create(
+            company=other_company,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=1,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        resp = self.api.get(self._url(other_invoice.id))
+        self.assertEqual(resp.status_code, 404)
+
+    # --- 3. Happy path: issued ---
+
+    def test_issued_invoice_returns_200_pdf(self):
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+
+    # --- 4. Happy path: paid ---
+
+    def test_paid_invoice_returns_200_pdf(self):
+        paid = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="paid",
+            date=datetime.date(2026, 1, 15),
+            sequential=2,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        InvoiceLine.objects.create(
+            invoice=paid,
+            product=self.product,
+            quantity=5,
+            unit_price=Decimal("20.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        EcuadorianInvoiceDetails.objects.create(
+            invoice=paid,
+            access_key="2" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+        )
+        resp = self.api.get(self._url(paid.id))
+        self.assertEqual(resp.status_code, 200)
+
+    # --- 5. Status guard: draft ---
+
+    def test_draft_invoice_returns_400(self):
+        draft = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="draft",
+            date=datetime.date(2026, 1, 15),
+            sequential=3,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("0.00"),
+            subtotal_standard=Decimal("0.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+        resp = self.api.get(self._url(draft.id))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("error", resp.json())
+
+    # --- 6. Status guard: cancelled ---
+
+    def test_cancelled_invoice_returns_400(self):
+        cancelled = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="cancelled",
+            date=datetime.date(2026, 1, 15),
+            sequential=4,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("0.00"),
+            subtotal_standard=Decimal("0.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+        resp = self.api.get(self._url(cancelled.id))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("error", resp.json())
+
+    # --- 7. Content-Type ---
+
+    def test_content_type_is_pdf(self):
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("application/pdf", resp.get("Content-Type", ""))
+
+    # --- 8. Content-Disposition ---
+
+    def test_content_disposition_attachment(self):
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        disposition = resp.get("Content-Disposition", "")
+        self.assertIn("attachment", disposition)
+        self.assertIn("factura_", disposition)
+
+    # --- 9. Filename sanitization (CRLF injection) ---
+
+    def test_content_disposition_filename_no_header_injection(self):
+        # Patch invoice_number to contain CRLF injection characters
+        with patch.object(
+            type(self.issued),
+            'invoice_number',
+            new_callable=lambda: property(lambda self: '001-001-000000001\r\nX-Injected: evil'),
+        ):
+            resp = self.api.get(self._url(self.issued.id))
+        # Even if rendering fails, the header must not contain CRLF
+        disposition = resp.get("Content-Disposition", "")
+        self.assertNotIn('\r', disposition)
+        self.assertNotIn('\n', disposition)
+
+    # --- 10. Permission: accountant cannot download ---
+
+    def test_accountant_cannot_download_pdf(self):
+        accountant = make_user(self.company, "pdfacc", role="accountant")
+        resp = auth_client(accountant).get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 403)
+
+    # --- 11. PDF content ---
+
+    def test_pdf_contains_mock_bytes(self):
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b'%PDF-mock')
+
+    # --- 12. Audit log ---
+
+    def test_audit_log_created_on_pdf_download(self):
+        self.api.get(self._url(self.issued.id))
+        log = AuditLog.objects.filter(
+            action='invoice.pdf_downloaded',
+            object_id=self.issued.id,
+        ).first()
+        self.assertIsNotNone(log)
+        self.assertEqual(log.company, self.company)
+
+    # --- 13. SRI authorized invoice renders without crash ---
+
+    def test_pdf_with_sri_authorized_invoice(self):
+        self.sri_details.sri_status = 'authorized'
+        self.sri_details.sri_authorization_number = '9' * 49
+        self.sri_details.save()
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+
+    # --- 14. WeasyPrint OSError propagates (returns 500) ---
+
+    def test_weasyprint_oserror_propagates(self):
+        # Stop the setUp patcher so we can install a new one that raises OSError.
+        # Use raise_request_exception=False so Django returns 500 instead of re-raising.
+        self.pdf_patcher.stop()
+        try:
+            error_client = APIClient(raise_request_exception=False)
+            error_client.force_authenticate(user=self.user)
+            with patch('documents.renderers.pdf.weasyprint') as mock_wp:
+                mock_wp.HTML.return_value.write_pdf.side_effect = OSError("font error")
+                resp = error_client.get(self._url(self.issued.id))
+            self.assertEqual(resp.status_code, 500)
+        finally:
+            # Restart the original patcher so addCleanup can stop it without error
+            self.pdf_patcher.start()
+
+    # --- 15. No SRI details still renders ---
+
+    def test_no_sri_details_still_renders(self):
+        EcuadorianInvoiceDetails.objects.filter(invoice=self.issued).delete()
+        resp = self.api.get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b'%PDF-mock')
+
+    # --- 16. Admin happy path ---
+
+    def test_admin_can_download_pdf(self):
+        admin = make_user(self.company, "pdfadmin", role="admin")
+        resp = auth_client(admin).get(self._url(self.issued.id))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("application/pdf", resp.get("Content-Type", ""))
