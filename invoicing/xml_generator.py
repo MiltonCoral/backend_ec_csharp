@@ -141,6 +141,14 @@ def generate_sri_xml(invoice_id):
     access_key = sri_details.access_key
     is_consumidor_final = getattr(invoice, "is_consumidor_final", False)
 
+    # Read EcuadorComplianceProfile for this company.
+    # Falls back to safe defaults if no profile exists.
+    try:
+        from core.models import EcuadorComplianceProfile
+        _profile = EcuadorComplianceProfile.objects.get(company=company)
+    except EcuadorComplianceProfile.DoesNotExist:
+        _profile = None
+
     # Ambiente: map string value to numeric code
     ambiente = AMBIENTE_MAP.get(str(sri_details.environment).upper(), "1")
 
@@ -169,15 +177,24 @@ def generate_sri_xml(invoice_id):
     info_tributaria = ET.SubElement(root, "infoTributaria")
     ET.SubElement(info_tributaria, "ambiente").text = ambiente
     ET.SubElement(info_tributaria, "tipoEmision").text = "1"   # 1=normal offline
-    ET.SubElement(info_tributaria, "razonSocial").text = company.name
-    ET.SubElement(info_tributaria, "nombreComercial").text = company.name  # MVP fallback
+    ET.SubElement(info_tributaria, "razonSocial").text = (
+        _profile.razon_social_sri if _profile and _profile.razon_social_sri else company.name
+    )
+    ET.SubElement(info_tributaria, "nombreComercial").text = (
+        (_profile.nombre_comercial if _profile and _profile.nombre_comercial else None)
+        or (_profile.razon_social_sri if _profile and _profile.razon_social_sri else None)
+        or company.name
+    )
     ET.SubElement(info_tributaria, "ruc").text = company.ruc
     ET.SubElement(info_tributaria, "claveAcceso").text = access_key
     ET.SubElement(info_tributaria, "codDoc").text = "01"   # 01 = Factura
     ET.SubElement(info_tributaria, "estab").text = sri_details.establishment
     ET.SubElement(info_tributaria, "ptoEmi").text = sri_details.emission_point
     ET.SubElement(info_tributaria, "secuencial").text = str(invoice.sequential).zfill(9)
-    ET.SubElement(info_tributaria, "dirMatriz").text = _require_str(company.address)
+    ET.SubElement(info_tributaria, "dirMatriz").text = _require_str(
+        (_profile.direccion_matriz_sri if _profile and _profile.direccion_matriz_sri else None)
+        or company.address or ''
+    )
 
     # -----------------------------------------------------------------------
     # 3. <infoFactura> — element ORDER is enforced by XSD sequence
@@ -191,7 +208,14 @@ def generate_sri_xml(invoice_id):
     info_factura = ET.SubElement(root, "infoFactura")
     ET.SubElement(info_factura, "fechaEmision").text = invoice.date.strftime("%d/%m/%Y")
     ET.SubElement(info_factura, "dirEstablecimiento").text = _require_str(company.address)
-    ET.SubElement(info_factura, "obligadoContabilidad").text = "SI"   # MVP: all RUC holders
+    _ce = (_profile.contribuyente_especial.strip() if _profile and _profile.contribuyente_especial else '')
+    if _ce:
+        ET.SubElement(info_factura, "contribuyenteEspecial").text = _ce
+    ET.SubElement(info_factura, "obligadoContabilidad").text = (
+        _profile.obligado_contabilidad if _profile else 'SI'
+    )
+    # RIMPE and agente_retencion XML elements deferred — require SRI compliance review
+    # of element positioning and interaction with rate tables before implementing.
     ET.SubElement(info_factura, "tipoIdentificacionComprador").text = tipo_id
     ET.SubElement(info_factura, "razonSocialComprador").text = razon_social_comprador
     ET.SubElement(info_factura, "identificacionComprador").text = identificacion

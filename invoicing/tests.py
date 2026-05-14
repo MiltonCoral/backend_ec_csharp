@@ -2272,3 +2272,236 @@ class PdfDownloadEndpointTests(TestCase):
         resp = auth_client(admin).get(self._url(self.issued.id))
         self.assertEqual(resp.status_code, 200)
         self.assertIn("application/pdf", resp.get("Content-Type", ""))
+
+
+# ── T-13A: EcuadorComplianceProfile services integration tests ────────────────
+
+from core.models import EcuadorComplianceProfile
+
+
+class InvoiceServicesProfileIntegrationTests(TestCase):
+    """
+    Tests that post_invoice_transaction reads profile values when a profile
+    exists, and falls back to invoice defaults when no profile is configured.
+    """
+
+    def setUp(self):
+        self.company = Company.objects.create(
+            name="Profile Integration Co",
+            ruc="1790012345001",
+            address="Av. Test 123, Quito",
+            tax_rate=Decimal("15.00"),
+        )
+        seed_accounts(self.company)
+        self.client_obj = make_client(self.company)
+        self.product = make_product(self.company, price="10.00", cost="5.00", stock=50)
+
+    def _issue_invoice(self):
+        """Create a fresh draft invoice and issue it via post_invoice_transaction."""
+        draft = make_draft_invoice(self.company, self.client_obj, [(self.product, 1)])
+        return post_invoice_transaction(draft.id)
+
+    def test_services_uses_profile_environment(self):
+        """When profile has sri_environment=PRODUCCION, EcuadorianInvoiceDetails.environment == PRODUCCION."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            sri_environment='PRODUCCION',
+        )
+        invoice = self._issue_invoice()
+        details = EcuadorianInvoiceDetails.objects.get(invoice=invoice)
+        self.assertEqual(details.environment, 'PRODUCCION')
+
+    def test_services_fallback_when_no_profile(self):
+        """No profile → EcuadorianInvoiceDetails.environment == PRUEBAS."""
+        invoice = self._issue_invoice()
+        details = EcuadorianInvoiceDetails.objects.get(invoice=invoice)
+        self.assertEqual(details.environment, 'PRUEBAS')
+
+    def test_services_uses_profile_establishment(self):
+        """When profile has default_establishment=002, EcuadorianInvoiceDetails.establishment == 002."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            default_establishment='002',
+        )
+        invoice = self._issue_invoice()
+        details = EcuadorianInvoiceDetails.objects.get(invoice=invoice)
+        self.assertEqual(details.establishment, '002')
+
+    def test_services_uses_profile_emission_point(self):
+        """When profile has default_emission_point=003, EcuadorianInvoiceDetails.emission_point == 003."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            default_emission_point='003',
+        )
+        invoice = self._issue_invoice()
+        details = EcuadorianInvoiceDetails.objects.get(invoice=invoice)
+        self.assertEqual(details.emission_point, '003')
+
+
+# ── T-13A: XmlGenerator profile integration tests ────────────────────────────
+
+class XmlGeneratorProfileIntegrationTests(TestCase):
+    """
+    Tests that generate_sri_xml() uses EcuadorComplianceProfile values
+    with safe fallbacks when no profile exists.
+    """
+
+    def setUp(self):
+        self.company = Company.objects.create(
+            name="XML Profile Co",
+            ruc="1790085783001",
+            address="Av. Original 456",
+            tax_rate=Decimal("15.00"),
+        )
+        self.client_obj = Client.objects.create(
+            company=self.company,
+            name="Test Client",
+            identifier_type="ruc",
+            identifier_number="0992345678001",
+        )
+        self.product = Product.objects.create(
+            company=self.company,
+            name="Widget",
+            sku="SKU-001",
+            tax_type="standard",
+            price=Decimal("10.00"),
+            cost=Decimal("5.00"),
+            stock_quantity=100,
+        )
+        self.invoice = Invoice.objects.create(
+            company=self.company,
+            client=self.client_obj,
+            status="issued",
+            date=datetime.date(2026, 1, 15),
+            sequential=1,
+            establishment="001",
+            emission_point="001",
+            payment_method="cash",
+            subtotal=Decimal("100.00"),
+            subtotal_standard=Decimal("100.00"),
+            subtotal_zero=Decimal("0.00"),
+            subtotal_exempt=Decimal("0.00"),
+            discount_amount=Decimal("0.00"),
+            tax_amount=Decimal("15.00"),
+            total_amount=Decimal("115.00"),
+        )
+        InvoiceLine.objects.create(
+            invoice=self.invoice,
+            product=self.product,
+            quantity=10,
+            unit_price=Decimal("10.00"),
+            subtotal=Decimal("100.00"),
+            tax_type="standard",
+            tax_rate_applied=Decimal("15.00"),
+            discount_amount=Decimal("0.00"),
+        )
+        self.sri_details = EcuadorianInvoiceDetails.objects.create(
+            invoice=self.invoice,
+            access_key="1" * 49,
+            environment="PRUEBAS",
+            emission_type="1",
+            establishment="001",
+            emission_point="001",
+            document_type="01",
+        )
+
+    def _xml_root(self):
+        from invoicing.xml_generator import generate_sri_xml
+        xml_str = generate_sri_xml(self.invoice.id)
+        return _ET.fromstring(xml_str)
+
+    def _text(self, root, tag):
+        el = root.find(".//" + tag)
+        return el.text if el is not None else None
+
+    def test_xml_uses_razon_social_sri(self):
+        """Profile with razon_social_sri set → <razonSocial> uses it."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            razon_social_sri='XYZ S.A.',
+        )
+        root = self._xml_root()
+        self.assertEqual(self._text(root, 'razonSocial'), 'XYZ S.A.')
+
+    def test_xml_fallback_company_name_no_profile(self):
+        """No profile → <razonSocial> uses company.name."""
+        root = self._xml_root()
+        self.assertEqual(self._text(root, 'razonSocial'), self.company.name)
+
+    def test_xml_uses_nombre_comercial(self):
+        """Profile with nombre_comercial set → <nombreComercial> uses it."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            nombre_comercial='La Paella',
+        )
+        root = self._xml_root()
+        self.assertEqual(self._text(root, 'nombreComercial'), 'La Paella')
+
+    def test_xml_uses_obligado_no(self):
+        """Profile with obligado_contabilidad=NO → <obligadoContabilidad>NO.</"""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            obligado_contabilidad='NO',
+        )
+        root = self._xml_root()
+        self.assertEqual(self._text(root, 'obligadoContabilidad'), 'NO')
+
+    def test_xml_fallback_obligado_si_no_profile(self):
+        """No profile → <obligadoContabilidad>SI.</"""
+        root = self._xml_root()
+        self.assertEqual(self._text(root, 'obligadoContabilidad'), 'SI')
+
+    def test_xml_contribuyente_especial_omitted_when_empty(self):
+        """Profile with contribuyente_especial='' → <contribuyenteEspecial> absent."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            contribuyente_especial='',
+        )
+        root = self._xml_root()
+        el = root.find('.//contribuyenteEspecial')
+        self.assertIsNone(el, '<contribuyenteEspecial> must be absent when empty')
+
+    def test_xml_contribuyente_especial_included_when_set(self):
+        """Profile with contribuyente_especial=5368 → <contribuyenteEspecial>5368.</"""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            contribuyente_especial='5368',
+        )
+        root = self._xml_root()
+        el = root.find('.//contribuyenteEspecial')
+        self.assertIsNotNone(el, '<contribuyenteEspecial> must be present when set')
+        self.assertEqual(el.text, '5368')
+
+    def test_xml_uses_direccion_matriz_sri(self):
+        """Profile with direccion_matriz_sri set → <dirMatriz> uses it."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            direccion_matriz_sri='Av. Test 123',
+        )
+        root = self._xml_root()
+        self.assertEqual(self._text(root, 'dirMatriz'), 'Av. Test 123')
+
+    def test_xml_fallback_company_address_no_profile(self):
+        """No profile → <dirMatriz> uses company.address."""
+        root = self._xml_root()
+        self.assertEqual(self._text(root, 'dirMatriz'), self.company.address)
+
+    def test_xml_contribuyente_especial_omitted_when_whitespace_only(self):
+        """Profile with contribuyente_especial='   ' → <contribuyenteEspecial> absent."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            contribuyente_especial='   ',
+        )
+        from invoicing.xml_generator import generate_sri_xml
+        xml_str = generate_sri_xml(self.invoice.id)
+        self.assertNotIn('<contribuyenteEspecial>', xml_str)
+
+    def test_xml_contribuyente_especial_stripped_value_used(self):
+        """Profile with contribuyente_especial='  5368  ' → emits stripped value."""
+        EcuadorComplianceProfile.objects.create(
+            company=self.company,
+            contribuyente_especial='  5368  ',
+        )
+        from invoicing.xml_generator import generate_sri_xml
+        xml_str = generate_sri_xml(self.invoice.id)
+        self.assertIn('<contribuyenteEspecial>5368</contribuyenteEspecial>', xml_str)

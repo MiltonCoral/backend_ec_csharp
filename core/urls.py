@@ -38,6 +38,7 @@ from users.views import (
     TeamReactivateView,
     ValidateRucView,
 )
+from core.views_ecuador_profile import EcuadorComplianceProfileView
 
 router = DefaultRouter()
 router.register('products', ProductViewSet, basename='product')
@@ -193,6 +194,7 @@ urlpatterns = [
 
     # Company
     path('api/company/', CompanyProfileView.as_view(), name='company_profile'),
+    path('api/ecuador-profile/', EcuadorComplianceProfileView.as_view(), name='ecuador_profile'),
 
     # Dashboard
     path('api/dashboard/', DashboardView.as_view(), name='dashboard'),

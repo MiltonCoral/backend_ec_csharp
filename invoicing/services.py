@@ -64,19 +64,29 @@ def post_invoice_transaction(invoice_id, user=None):
         'discount_amount', 'tax_amount', 'total_amount', 'status', 'issued_at',
     ])
 
-    # Auto-create EcuadorianInvoiceDetails and generate claveAcceso (PRUEBAS environment).
-    # PRODUCCION requires a company compliance profile — deferred to post-MVP.
-    _env = "PRUEBAS"
+    # Read SRI environment and emission defaults from EcuadorComplianceProfile if it exists.
+    # Falls back to safe defaults if no profile is configured (backward compatible).
+    try:
+        from core.models import EcuadorComplianceProfile
+        _profile = EcuadorComplianceProfile.objects.get(company=invoice.company)
+        _env = _profile.sri_environment
+        _establishment = _profile.default_establishment
+        _emission_point = _profile.default_emission_point
+    except EcuadorComplianceProfile.DoesNotExist:
+        _env = 'PRUEBAS'
+        _establishment = invoice.establishment
+        _emission_point = invoice.emission_point
+
     _sri, _created = EcuadorianInvoiceDetails.objects.get_or_create(
         invoice=invoice,
         defaults={
-            "access_key": "",
-            "environment": _env,
-            "emission_type": "1",
-            "establishment": invoice.establishment,
-            "emission_point": invoice.emission_point,
-            "document_type": "01",
-            "numeric_code": "",
+            'access_key': '',
+            'environment': _env,
+            'emission_type': '1',
+            'establishment': _establishment,
+            'emission_point': _emission_point,
+            'document_type': '01',
+            'numeric_code': '',
         },
     )
     _valid_key = (
