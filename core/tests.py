@@ -1,3 +1,6 @@
+import logging
+from unittest.mock import MagicMock, patch
+
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.core.management import call_command
 from django.test import TestCase
@@ -320,3 +323,186 @@ class EcuadorComplianceProfileAPITests(TestCase):
         self.assertEqual(resp.json()['contribuyente_especial'], '')
         profile = EcuadorComplianceProfile.objects.get(company=self.company)
         self.assertEqual(profile.contribuyente_especial, '')
+
+
+# ── T-13B: SRI RUC Lookup Tests ──────────────────────────────────────────────
+
+_LOOKUP_URL = '/api/ecuador-profile/ruc-lookup/'
+
+# A realistic SRI response shape used by success tests
+_SRI_SUCCESS_BODY = {
+    'razonSocial': 'EMPRESA DEMO S.A.',
+    'nombreComercial': 'DEMO',
+    'direccionMatriz': 'AV. REPUBLICA E7-65',
+    'obligadoContabilidad': 'SI',
+    'contribuyenteEspecial': '5368',
+    'agenteRetencion': '1',
+    'tipoContribuyente': 'RIMPE EMPRENDEDOR',
+}
+
+
+class SRIRucLookupTests(TestCase):
+    """
+    T-13B: best-effort SRI prefill endpoint.
+
+    All requests.get calls are mocked — no real network calls.
+    """
+
+    def setUp(self):
+        self.company = _make_company('1790012345001', 'Lookup Test Co')
+        self.admin = _make_user(self.company, 'lookup_admin@test.local', role='admin')
+        self.staff = _make_user(self.company, 'lookup_staff@test.local', role='staff')
+        self.accountant = _make_user(
+            self.company, 'lookup_accountant@test.local', role='accountant'
+        )
+        self.c_admin = _auth_client(self.admin)
+        self.c_staff = _auth_client(self.staff)
+        self.c_acc = _auth_client(self.accountant)
+
+    # ── 1. Success path ───────────────────────────────────────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_lookup_returns_prefill_on_success(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = _SRI_SUCCESS_BODY
+        mock_get.return_value = mock_resp
+
+        resp = self.c_admin.post(_LOOKUP_URL, {}, format='json')
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['source'], 'sri')
+        prefill = data['prefill']
+        self.assertIsNotNone(prefill)
+        self.assertEqual(prefill['razon_social_sri'], 'EMPRESA DEMO S.A.')
+        self.assertEqual(prefill['nombre_comercial'], 'DEMO')
+        self.assertEqual(prefill['direccion_matriz_sri'], 'AV. REPUBLICA E7-65')
+        self.assertEqual(prefill['obligado_contabilidad'], 'SI')
+        self.assertEqual(prefill['contribuyente_especial'], '5368')
+        self.assertEqual(prefill['agente_retencion'], '1')
+        self.assertEqual(prefill['rimpe'], 'emprendedor')
+
+    # ── 2. requests.RequestException ────────────────────────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_lookup_returns_null_on_requests_exception(self, mock_get):
+        import requests as req_lib
+        mock_get.side_effect = req_lib.RequestException('connection refused')
+
+        resp = self.c_admin.post(_LOOKUP_URL, {}, format='json')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {'prefill': None, 'source': 'error'})
+
+    # ── 3. requests.Timeout ──────────────────────────────────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_lookup_returns_null_on_timeout(self, mock_get):
+        import requests as req_lib
+        mock_get.side_effect = req_lib.Timeout('timed out')
+
+        resp = self.c_admin.post(_LOOKUP_URL, {}, format='json')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {'prefill': None, 'source': 'error'})
+
+    # ── 4. Malformed JSON body ────────────────────────────────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_lookup_returns_null_on_malformed_json(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.side_effect = ValueError('No JSON object could be decoded')
+        mock_get.return_value = mock_resp
+
+        resp = self.c_admin.post(_LOOKUP_URL, {}, format='json')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {'prefill': None, 'source': 'error'})
+
+    # ── 5. Non-200 HTTP response ──────────────────────────────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_lookup_returns_null_on_non_200_response(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 503
+        mock_get.return_value = mock_resp
+
+        resp = self.c_admin.post(_LOOKUP_URL, {}, format='json')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {'prefill': None, 'source': 'error'})
+
+    # ── 6. Authentication required ────────────────────────────────────────────
+
+    def test_lookup_requires_authentication(self):
+        resp = APIClient().post(_LOOKUP_URL, {}, format='json')
+        self.assertIn(resp.status_code, (401, 403))
+
+    # ── 7. Accountant role is rejected ───────────────────────────────────────
+
+    def test_lookup_requires_admin_or_staff(self):
+        resp = self.c_acc.post(_LOOKUP_URL, {}, format='json')
+        self.assertEqual(resp.status_code, 403)
+
+    # ── 8. RUC always comes from company, not request body ────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_lookup_uses_company_ruc_not_request_body(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = _SRI_SUCCESS_BODY
+        mock_get.return_value = mock_resp
+
+        # POST a different RUC in the request body — it must be ignored
+        resp = self.c_admin.post(
+            _LOOKUP_URL, {'ruc': '9999999999999'}, format='json'
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        # Verify the actual URL used by requests.get contains the company RUC
+        called_url = mock_get.call_args[0][0]
+        self.assertIn(self.company.ruc, called_url)
+        self.assertNotIn('9999999999999', called_url)
+
+    # ── 9. No DB writes on success ────────────────────────────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_lookup_does_not_write_to_database(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = _SRI_SUCCESS_BODY
+        mock_get.return_value = mock_resp
+
+        profile_count_before = EcuadorComplianceProfile.objects.count()
+
+        resp = self.c_admin.post(_LOOKUP_URL, {}, format='json')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['source'], 'sri')
+        # No profile should have been created
+        self.assertEqual(
+            EcuadorComplianceProfile.objects.count(), profile_count_before
+        )
+
+    # ── 10. WARNING log masks full RUC ────────────────────────────────────────
+
+    @patch('core.views_ecuador_profile.requests.get')
+    def test_warning_log_masks_ruc(self, mock_get):
+        import requests as req_lib
+        mock_get.side_effect = req_lib.RequestException('refused')
+
+        with self.assertLogs('core.views_ecuador_profile', level='WARNING') as cm:
+            self.c_admin.post(_LOOKUP_URL, {}, format='json')
+
+        # At least one warning must have been emitted
+        self.assertTrue(len(cm.output) >= 1)
+
+        full_ruc = self.company.ruc  # '1790012345001'
+        log_text = '\n'.join(cm.output)
+
+        # The first 6 chars appear in the log (masked prefix)
+        self.assertIn(full_ruc[:6], log_text)
+        # The full RUC must NOT appear
+        self.assertNotIn(full_ruc, log_text)
