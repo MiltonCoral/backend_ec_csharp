@@ -1,6 +1,8 @@
 # Carpetas de compilación
 [Bb]in/
 [Oo]bj/
+[Dd]ebug/
+[Rr]elease/
 
 # Archivos de configuración de usuario de IDEs
 .vs/
