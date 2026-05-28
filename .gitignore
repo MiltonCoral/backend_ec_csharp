@@ -1,0 +1,19 @@
+# Carpetas de compilación
+[Bb]in/
+[Oo]bj/
+
+# Archivos de configuración de usuario de IDEs
+.vs/
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Resultados de pruebas
+[Tt]est[Rr]esult*/
+[Bb]uild[Ll]og.*
+
+# Paquetes NuGet (si no usas PackageReference)
+[Pp]ackages/
+*.nupkg
