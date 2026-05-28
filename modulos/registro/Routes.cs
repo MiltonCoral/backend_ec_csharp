@@ -7,41 +7,73 @@ public static class RegistroRoutes
         app.MapPost("/api/auth/register/", async (RegistroRequest req) =>
         {
             using var conn = Db.GetConnection();
-            
+
             // 1. Verificar email duplicado
             if (RegistroQueries.ExisteEmail(conn, req.owner_email))
                 return Results.BadRequest(new { detail = "El correo electrónico ya está registrado." });
 
-            // 2. Verificar en SRI (reutilizando la lógica)
+            // 2. Verificar en SRI (online — sin validación offline)
             var validacionSri = await EcService.VerificarRuc(req.company_ruc);
+            
+            // Si el SRI está caído, permitimos registro igual (soft-fail) pero logueamos
+            // Si respondió y el RUC es inválido, bloqueamos
             if (!(bool)validacionSri["sri_caido"]! && !(bool)validacionSri["valido"]!)
                 return Results.BadRequest(new { detail = validacionSri["error"] });
 
-            var razonSocial = validacionSri.ContainsKey("razon_social") ? validacionSri["razon_social"].ToString() : req.company_name;
+            var razonSocial = validacionSri.ContainsKey("razon_social") 
+                ? validacionSri["razon_social"].ToString() 
+                : req.company_name;
 
             // 3. Hashear contraseña
             var hashedPw = AuthUtils.HashPassword(req.owner_password);
 
-            // 4. Transacción e Inserción
+            // 4. Transacción: Empresa + Usuario + Cuentas contables
             using var tx = conn.BeginTransaction();
             try
             {
                 var resultado = RegistroQueries.InsertarEmpresaYUsuario(
-                    conn, tx, req.company_name, req.company_ruc, razonSocial!, 
-                    req.owner_name, req.owner_email, hashedPw
+                    conn, tx,
+                    companyName: req.company_name,
+                    ruc: req.company_ruc,
+                    razonSocial: razonSocial!,
+                    country: "EC",           // Default Ecuador
+                    plan: "free",           // Default plan
+                    taxRate: 15.00m,        // IVA default Ecuador
+                    address: "",
+                    phone: "",
+                    ownerName: req.owner_name,
+                    ownerEmail: req.owner_email,
+                    hashedPassword: hashedPw
                 );
-                
+
                 tx.Commit();
-                return Results.Ok(new { user_id = resultado["user_id"], message = "Registro exitoso." });
+
+                return Results.Ok(new
+                {
+                    user_id = resultado["user_id"],
+                    company_id = resultado["company_id"],
+                    message = "Registro exitoso."
+                });
+            }
+            catch (PostgresException pgEx) when (pgEx.SqlState == "23505") // unique_violation
+            {
+                tx.Rollback();
+                return Results.BadRequest(new { detail = "El RUC o email ya están registrados." });
             }
             catch (Exception)
             {
                 tx.Rollback();
+                // En dev puedes loguear ex.ToString(); en prod no expongas detalles
                 return Results.Problem("Error interno en la base de datos.");
             }
-        });
+        })
+        .RequireRateLimiting("auth"); // <-- Throttle 10 req/min
     }
 }
 
-// Record para el body del request (C# usa records para DTOs limpios)
-public record RegistroRequest(string company_name, string company_ruc, string owner_name, string owner_email, string owner_password);
+public record RegistroRequest(
+    string company_name,
+    string company_ruc,
+    string owner_name,
+    string owner_email,
+    string owner_password);

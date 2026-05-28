@@ -1,11 +1,13 @@
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
+
 var builder = WebApplication.CreateBuilder(args);
 
-// Configurar JWT Authentication global
-
+//JWT
 var jwtKey = Environment.GetEnvironmentVariable("JWT_SECRET_KEY")
     ?? throw new InvalidOperationException("Variable JWT_SECRET_KEY no configurada");
 
-
+//RATE LIMITER
 builder.Services.AddAuthentication("Bearer")
     .AddJwtBearer(options =>
     {
@@ -22,13 +24,30 @@ builder.Services.AddAuthentication("Bearer")
 
 builder.Services.AddAuthorization();
 
+// ─── Rate Limiting ───
+builder.Services.AddRateLimiter(options =>
+{
+    options.AddFixedWindowLimiter("auth", opt =>
+    {
+        opt.PermitLimit = 10;
+        opt.Window = TimeSpan.FromMinutes(1);
+        opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        opt.QueueLimit = 0;
+    });
+    options.OnRejected = (ctx, ct) =>
+    {
+        ctx.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        return ValueTask.CompletedTask;
+    };
+});
+
 var app = builder.Build();
 
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter(); // <-- ANTES de mapear rutas
 
-// Mapear rutas modulares procedimentales
-app.MapValidacionEcRoutes(); // Probar ruc manualmente
+app.MapValidacionEcRoutes();
 app.MapRegistroRoutes();
 app.MapLoginRoutes();
 
