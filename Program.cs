@@ -52,11 +52,22 @@ builder.Services.AddRateLimiter(options =>
     };
 });
 
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("Frontend", p => p
+        .WithOrigins(builder.Configuration["CORS_ALLOWED_ORIGINS"]!.Split(','))
+        .AllowCredentials()
+        .AllowAnyHeader()
+        .AllowAnyMethod());
+});
+
 var app = builder.Build();
 
+app.UseCors("Frontend");
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseRateLimiter(); // <-- ANTES de mapear rutas
+
 
 app.MapValidacionEcRoutes();
 app.MapRegistroRoutes();
