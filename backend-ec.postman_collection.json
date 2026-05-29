@@ -1,0 +1,196 @@
+{
+  "info": {
+    "_postman_id": "c74287d5-6eda-470e-82de-4318b3aaf539",
+    "name": "backend-ec",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "_exporter_id": "35099484"
+  },
+  "item": [
+    {
+      "name": "validar empresa modulo empresa real",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://localhost:5000/api/auth/validate-ruc/?value=1792060346001&country=EC",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "5000",
+          "path": [
+            "api",
+            "auth",
+            "validate-ruc",
+            ""
+          ],
+          "query": [
+            {
+              "key": "value",
+              "value": "1792060346001"
+            },
+            {
+              "key": "country",
+              "value": "EC"
+            }
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "validar empresa modulo empresa falsa",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://localhost:5000/api/auth/validate-ruc/?value=1790012369001&country=EC",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "5000",
+          "path": [
+            "api",
+            "auth",
+            "validate-ruc",
+            ""
+          ],
+          "query": [
+            {
+              "key": "value",
+              "value": "1790012369001"
+            },
+            {
+              "key": "country",
+              "value": "EC"
+            }
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Validar Registro Empresa No valido",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"company_name\": \"Mi Empresa S.A.\",\n    \"company_ruc\": \"1790012369001\",\n    \"owner_name\": \"Juan Pérez\",\n    \"owner_email\": \"juan@empresa.com\",\n    \"owner_password\": \"SecurePass123!\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "http://localhost:5000/api/auth/register/",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "5000",
+          "path": [
+            "api",
+            "auth",
+            "register",
+            ""
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Validar Registro Empresa Valido",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"company_name\": \"Santa María S.A.\",\n  \"company_ruc\": \"1792060346001\",\n  \"owner_name\": \"Carlos Martínez\",\n  \"owner_email\": \"gerencia@santamaria.com\",\n  \"owner_password\": \"SantaMaria2026!\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "http://localhost:5000/api/auth/register/",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "5000",
+          "path": [
+            "api",
+            "auth",
+            "register",
+            ""
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Login valido",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"email\": \"juan@empresa.com\",\n    \"password\": \"SecurePass123!\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "http://localhost:5000/api/token/",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "5000",
+          "path": [
+            "api",
+            "token",
+            ""
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Refresco del token",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"email\": \"juan@empresa.com\",\n    \"password\": \"SecurePass123!\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "http://localhost:5000/api/token/",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "5000",
+          "path": [
+            "api",
+            "token",
+            ""
+          ]
+        }
+      },
+      "response": []
+    }
+  ]
+}
