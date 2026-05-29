@@ -37,7 +37,7 @@ builder.Services.AddRateLimiter(options =>
         opt.QueueLimit = 0;
     });
 
-    options.AddFixedWindowLimiter("validate-ruc", opt =>
+    options.AddFixedWindowLimiter("validate_ruc", opt =>
     {
         opt.PermitLimit = 60;
         opt.Window = TimeSpan.FromMinutes(1);

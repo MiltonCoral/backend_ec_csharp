@@ -17,9 +17,12 @@ public static class RegistroRoutes
             
             // Si el SRI está caído, permitimos registro igual (soft-fail) pero logueamos
             // Si respondió y el RUC es inválido, bloqueamos
-            if (!(bool)validacionSri["sri_caido"]! && !(bool)validacionSri["valido"]!)
-                return Results.BadRequest(new { detail = validacionSri["error"] });
-
+             if (!(bool)validacionSri["valido"]!)
+            {
+                var errorMsg = validacionSri.TryGetValue("error", out var err) ? err?.ToString() : "Validación SRI fallida.";
+                return Results.BadRequest(new { detail = errorMsg });
+            }
+            
             var razonSocial = validacionSri.ContainsKey("razon_social") 
                 ? validacionSri["razon_social"].ToString() 
                 : req.company_name;
@@ -60,11 +63,13 @@ public static class RegistroRoutes
                 tx.Rollback();
                 return Results.BadRequest(new { detail = "El RUC o email ya están registrados." });
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 tx.Rollback();
-                // En dev puedes loguear ex.ToString(); en prod no expongas detalles
-                return Results.Problem("Error interno en la base de datos.");
+                Console.WriteLine("======== ERROR REGISTRO ========");
+                Console.WriteLine(ex.ToString());
+                Console.WriteLine("================================");
+                return Results.Problem($"Error: {ex.Message}");
             }
         })
         .RequireRateLimiting("auth"); // <-- Throttle 10 req/min
