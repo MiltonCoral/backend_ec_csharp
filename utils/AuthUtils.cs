@@ -108,6 +108,8 @@ public static class AuthUtils
     {
         var tokenHandler = new JwtSecurityTokenHandler();
 
+        tokenHandler.InboundClaimTypeMap.Clear();
+
         var validationParameters = new TokenValidationParameters
         {
             ValidateIssuer = false,
@@ -158,6 +160,8 @@ public static class AuthUtils
     public static ClaimsPrincipal? ValidateAccessToken(string token)
     {
         var tokenHandler = new JwtSecurityTokenHandler();
+
+        tokenHandler.InboundClaimTypeMap.Clear();
 
         var validationParameters = new TokenValidationParameters
         {

@@ -70,60 +70,58 @@ public static class LoginRoutes
         .RequireRateLimiting("auth");
 
         // ─── POST /api/token/refresh/ ───
-        app.MapPost("/api/token/refresh/", (HttpContext ctx, HttpResponse response, IConfiguration config) =>
+    app.MapPost("/api/token/refresh/", (HttpContext ctx, HttpResponse response, IConfiguration config) =>
+    {
+        var refreshToken = ctx.Request.Cookies["refresh_token"];
+        if (string.IsNullOrEmpty(refreshToken))
+            return Results.Unauthorized();
+
+        using var conn = Db.GetConnection();
+
+        // 1. Verificar blacklist
+        if (LoginQueries.IsTokenBlacklisted(conn, refreshToken))
+            return Results.Unauthorized();
+
+        // 2. Validar refresh token y extraer claims
+        var principal = AuthUtils.ValidateRefreshToken(refreshToken);
+        if (principal == null)
+            return Results.Unauthorized();
+
+        var userId    = int.Parse(principal.FindFirst("user_id")!.Value);
+        var companyId = int.Parse(principal.FindFirst("company_id")!.Value);
+        var role      = principal.FindFirst("role")!.Value;
+
+        // 3. Leer expiración directamente del JWT (evita el claim "exp" ambiguo)
+        var handler    = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler();
+        var jwtToken   = handler.ReadJwtToken(refreshToken);
+        var expiresAt  = jwtToken.ValidTo; // ya es DateTime UTC
+
+        // 4. Blacklist old refresh token
+        LoginQueries.BlacklistToken(conn, refreshToken, expiresAt);
+
+        // 5. Generar nuevos tokens
+        var newAccess  = AuthUtils.CreateAccessToken(userId, companyId, role);
+        var newRefresh = AuthUtils.CreateRefreshToken(userId, companyId, role);
+
+        // 6. Rotar cookie
+        var secure = bool.TryParse(config["COOKIE_SECURE"], out var cfgSecure) && cfgSecure;
+        response.Cookies.Append("refresh_token", newRefresh, new CookieOptions
         {
-            var refreshToken = ctx.Request.Cookies["refresh_token"];
-            if (string.IsNullOrEmpty(refreshToken))
-                return Results.Unauthorized();
+            HttpOnly = true,
+            Secure   = secure,
+            SameSite = SameSiteMode.Lax,
+            MaxAge   = TimeSpan.FromDays(7),
+            Path     = "/"
+        });
 
-            using var conn = Db.GetConnection();
-
-            // 1. Verificar blacklist
-            if (LoginQueries.IsTokenBlacklisted(conn, refreshToken))
-                return Results.Unauthorized();
-
-            // 2. Validar refresh token y extraer claims
-            var principal = AuthUtils.ValidateRefreshToken(refreshToken);
-            if (principal == null)
-                return Results.Unauthorized();
-
-            var userId = int.Parse(principal.FindFirst("user_id")!.Value);
-            var companyId = int.Parse(principal.FindFirst("company_id")!.Value);
-            var role = principal.FindFirst("role")!.Value;
-
-            // 3. Blacklist old refresh token
-            var expUnix = long.Parse(principal.FindFirst("exp")!.Value);
-            var expiresAt = DateTimeOffset.FromUnixTimeSeconds(expUnix).UtcDateTime;
-            LoginQueries.BlacklistToken(conn, refreshToken, expiresAt);
-
-            // 4. Generar nuevos tokens
-            var newAccess = AuthUtils.CreateAccessToken(userId, companyId, role);
-            var newRefresh = AuthUtils.CreateRefreshToken(userId, companyId, role);
-
-            // 5. Rotar cookie
-            var secure = bool.TryParse(config["COOKIE_SECURE"], out var cfgSecure) && cfgSecure;
-            response.Cookies.Append("refresh_token", newRefresh, new CookieOptions
-            {
-                HttpOnly = true,
-                Secure = secure,
-                SameSite = SameSiteMode.Lax,
-                MaxAge = TimeSpan.FromDays(7),
-                Path = "/"
-            });
-
-            // 6. Retornar nuevo access + user
-            return Results.Ok(new
-            {
-                access = newAccess,
-                user = new
-                {
-                    id = userId,
-                    role = role,
-                    company_id = companyId
-                }
-            });
-        })
-        .RequireRateLimiting("auth");
+        // 7. Retornar nuevo access + user
+        return Results.Ok(new
+        {
+            access = newAccess,
+            user   = new { id = userId, role, company_id = companyId }
+        });
+    })
+    .RequireRateLimiting("auth");
     }
 }
 
