@@ -32,6 +32,6 @@ public static class LogoutRoutes
 
             return Results.Ok(new { message = "Sesión cerrada correctamente." });
         })
-        .RequireAuthorization(); // Requiere JWT válido
+        .RequireAuthorization().RequireRateLimiting("user");; // Requiere JWT válido
     }
 }

@@ -16,7 +16,7 @@ public static class CompanyRoutes
 
             return Results.Ok(company);
         })
-        .RequireAuthorization();
+        .RequireAuthorization().RequireRateLimiting("user");;
 
         // ─── PUT /api/company/ ───
         // Solo admin puede editar. ruc, plan, country, is_active son read-only.
@@ -38,7 +38,7 @@ public static class CompanyRoutes
 
             return Results.Ok(new { message = "Perfil actualizado." });
         })
-        .RequireAuthorization();
+        .RequireAuthorization().RequireRateLimiting("user");;
     }
 }
 

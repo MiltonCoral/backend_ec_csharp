@@ -13,7 +13,7 @@ public static class TeamRoutes
             var members = TeamQueries.ListarMiembros(conn, companyId);
             return Results.Ok(members);
         })
-        .RequireAuthorization();
+        .RequireAuthorization().RequireRateLimiting("user");;
 
         // ─── POST /api/team/invite/ ───
         app.MapPost("/api/team/invite/", (InviteRequest req, HttpContext ctx) =>
@@ -81,7 +81,7 @@ public static class TeamRoutes
 
             return Results.Ok(new { message = "Miembro desactivado." });
         })
-        .RequireAuthorization();
+        .RequireAuthorization().RequireRateLimiting("user");;
 
         // ─── POST /api/team/{user_id}/reactivate/ ───
         app.MapPost("/api/team/{user_id:int}/reactivate/", (int user_id, HttpContext ctx) =>
@@ -123,7 +123,7 @@ public static class TeamRoutes
 
             return Results.Ok(new { message = "Miembro reactivado. Se envió nueva invitación para establecer contraseña." });
         })
-        .RequireAuthorization();
+        .RequireAuthorization().RequireRateLimiting("user");;
     }
 }
 
