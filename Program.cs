@@ -159,5 +159,12 @@ app.MapValidacionEcRoutes();  // Rutas para validación de datos ecuatorianos (e
 app.MapRegistroRoutes();      // Rutas para registro de usuarios
 app.MapLoginRoutes();         // Rutas para autenticación / login
 
+
+// ─── FASE 1: Nuevos módulos ───
+app.MapLogoutRoutes();        // ← nuevo
+app.MapCompanyRoutes();       // ← nuevo
+app.MapTeamRoutes();          // ← nuevo
+app.MapAcceptInviteRoutes();  // ← nuevo
+
 // ─── Iniciar la aplicación ───────────────────────────────────────────────────
 app.Run();
