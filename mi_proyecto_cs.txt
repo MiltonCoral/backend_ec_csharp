@@ -1,0 +1,1416 @@
+// ARCHIVO: database/Db.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/database/Db.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class Db
+{
+    // En producción esto viene de appsettings.json o variables de entorno
+    private static readonly string ConnectionString = "Host=localhost;Port=5432;Username=postgres;Password=miltonxd123;Database=backend-ec";
+
+    public static NpgsqlConnection GetConnection()
+    {
+        var conn = new NpgsqlConnection(ConnectionString);
+        conn.Open();
+        return conn;
+    }
+}
+
+
+#############################
+
+// ARCHIVO: modulos/accept-invite/Queries.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/accept-invite/Queries.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class AcceptInviteQueries
+{
+    public static int CrearUsuarioDesdeInvitacion(
+        NpgsqlConnection conn, NpgsqlTransaction tx,
+        int companyId, string name, string email, string hashedPassword, string role)
+    {
+        const string sql = @"
+            INSERT INTO users (company_id, name, email, password_hash, role, is_active)
+            VALUES (@cid, @name, @email, @pw, @role, TRUE)
+            RETURNING id;";
+
+        using var cmd = new NpgsqlCommand(sql, conn, tx);
+        cmd.Parameters.AddWithValue("cid", companyId);
+        cmd.Parameters.AddWithValue("name", name);
+        cmd.Parameters.AddWithValue("email", email);
+        cmd.Parameters.AddWithValue("pw", hashedPassword);
+        cmd.Parameters.AddWithValue("role", role);
+        return (int)cmd.ExecuteScalar()!;
+    }
+}
+
+#############################
+
+// ARCHIVO: modulos/accept-invite/Routes.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/accept-invite/Routes.cs
+--------------------------------------------------
+
+public static class AcceptInviteRoutes
+{
+    public static void MapAcceptInviteRoutes(this WebApplication app)
+    {
+        // ─── POST /api/auth/accept-invite/ ───
+        // PÚBLICO: no requiere JWT. El token viene del email de invitación.
+        app.MapPost("/api/auth/accept-invite/", (AcceptInviteRequest req) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.token) || string.IsNullOrWhiteSpace(req.password))
+                return Results.BadRequest(new { detail = "Token y contraseña son requeridos." });
+
+            using var conn = Db.GetConnection();
+
+            // 1. Buscar invitación
+            var invitacion = TeamQueries.ObtenerInvitacionPorToken(conn, req.token);
+            if (invitacion == null)
+                return Results.BadRequest(new { detail = "Token de invitación inválido." });
+
+            // 2. Validar expiración
+            var expiresAt = (DateTime)invitacion["expires_at"];
+            if (expiresAt < DateTime.UtcNow)
+                return Results.BadRequest(new { detail = "La invitación ha expirado." });
+
+            // 3. Validar que no haya sido usada
+            if (invitacion["used_at"] != null)
+                return Results.BadRequest(new { detail = "La invitación ya fue utilizada." });
+
+            var companyId = (int)invitacion["company_id"];
+            var email = (string)invitacion["email"];
+            var role = (string)invitacion["role"];
+            var name = (string)invitacion["name"];
+
+            // 4. Validar que el email no esté ya registrado
+            if (RegistroQueries.ExisteEmail(conn, email))
+                return Results.BadRequest(new { detail = "El email ya está registrado." });
+
+            // 5. Hashear contraseña y crear usuario
+            var hashedPw = AuthUtils.HashPassword(req.password);
+
+            using var tx = conn.BeginTransaction();
+            try
+            {
+                var userId = AcceptInviteQueries.CrearUsuarioDesdeInvitacion(
+                    conn, tx, companyId, name, email, hashedPw, role);
+
+                // Marcar invitación como usada
+                TeamQueries.MarcarInvitacionUsada(conn, tx, (int)invitacion["id"]);
+
+                tx.Commit();
+
+                // Audit (sin userId aún en el claim, usamos el creado)
+                AuditQueries.LogAction(conn, companyId, userId,
+                    action: "user.invite_accepted",
+                    objectType: "User",
+                    objectId: userId,
+                    detailJson: $"{{\"email\":\"{email}\"}}");
+
+                return Results.Ok(new
+                {
+                    user_id = userId,
+                    message = "Cuenta activada correctamente."
+                });
+            }
+            catch (Exception ex)
+            {
+                tx.Rollback();
+                Console.WriteLine($"[ERROR ACCEPT INVITE] {ex}");
+                return Results.Problem("Error al activar la cuenta.");
+            }
+        })
+        .RequireRateLimiting("auth");
+    }
+}
+
+public record AcceptInviteRequest(string token, string password);
+
+#############################
+
+// ARCHIVO: modulos/audit/Queries.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/audit/Queries.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class AuditQueries
+{
+    public static void LogAction(
+        NpgsqlConnection conn,
+        int? companyId,
+        int? userId,
+        string action,
+        string objectType,
+        int? objectId = null,
+        string? detailJson = null)
+    {
+        const string sql = @"
+            INSERT INTO audit_log (company_id, user_id, action, object_type, object_id, detail)
+            VALUES (@cid, @uid, @action, @objType, @objId, @detail::jsonb);";
+
+        using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("cid", companyId ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("uid", userId ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("action", action);
+        cmd.Parameters.AddWithValue("objType", objectType);
+        cmd.Parameters.AddWithValue("objId", objectId ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("detail", detailJson ?? (object)DBNull.Value);
+        cmd.ExecuteNonQuery();
+    }
+}
+
+#############################
+
+// ARCHIVO: modulos/company/Queries.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/company/Queries.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class CompanyQueries
+{
+    public static Dictionary<string, object>? ObtenerCompaniaPorId(NpgsqlConnection conn, int companyId)
+    {
+        using var cmd = new NpgsqlCommand(
+            @"SELECT id, name, ruc, address, phone, plan, country, tax_rate, is_active, onboarding_completed_at
+              FROM companies WHERE id = @id;", conn);
+        cmd.Parameters.AddWithValue("id", companyId);
+
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read())
+        {
+            return new Dictionary<string, object>
+            {
+                { "id", reader.GetInt32(0) },
+                { "name", reader.GetString(1) },
+                { "ruc", reader.GetString(2) },
+                { "address", reader.IsDBNull(3) ? "" : reader.GetString(3) },
+                { "phone", reader.IsDBNull(4) ? "" : reader.GetString(4) },
+                { "plan", reader.GetString(5) },
+                { "country", reader.GetString(6) },
+                { "tax_rate", reader.GetDecimal(7) },
+                { "is_active", reader.GetBoolean(8) },
+                { "onboarding_completed_at", reader.IsDBNull(9) ? null! : reader.GetDateTime(9) }
+            };
+        }
+        return null;
+    }
+
+    public static void ActualizarCompania(
+        NpgsqlConnection conn,
+        int companyId,
+        string name,
+        string address,
+        string phone)
+    {
+        const string sql = @"
+            UPDATE companies
+            SET name = @name, address = @address, phone = @phone
+            WHERE id = @id;";
+
+        using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("name", name);
+        cmd.Parameters.AddWithValue("address", address);
+        cmd.Parameters.AddWithValue("phone", phone);
+        cmd.Parameters.AddWithValue("id", companyId);
+        cmd.ExecuteNonQuery();
+    }
+}
+
+#############################
+
+// ARCHIVO: modulos/company/Routes.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/company/Routes.cs
+--------------------------------------------------
+
+public static class CompanyRoutes
+{
+    public static void MapCompanyRoutes(this WebApplication app)
+    {
+        // ─── GET /api/company/ ───
+        // Cualquier usuario autenticado puede ver su compañía
+        app.MapGet("/api/company/", (HttpContext ctx) =>
+        {
+            var (_, companyId, _) = TenantIsolation.GetCurrentUser(ctx);
+
+            using var conn = Db.GetConnection();
+            var company = CompanyQueries.ObtenerCompaniaPorId(conn, companyId);
+
+            if (company == null)
+                return Results.NotFound(new { detail = "Compañía no encontrada." });
+
+            return Results.Ok(company);
+        })
+        .RequireAuthorization();
+
+        // ─── PUT /api/company/ ───
+        // Solo admin puede editar. ruc, plan, country, is_active son read-only.
+        app.MapPut("/api/company/", (CompanyUpdateRequest req, HttpContext ctx) =>
+        {
+            var (userId, companyId, role) = TenantIsolation.GetCurrentUser(ctx);
+            TenantIsolation.RequireAdmin(role);
+
+            using var conn = Db.GetConnection();
+
+            // Audit: antes de actualizar
+            AuditQueries.LogAction(conn, companyId, userId,
+                action: "company.updated",
+                objectType: "Company",
+                objectId: companyId,
+                detailJson: $"{{\"name\":\"{req.name}\"}}");
+
+            CompanyQueries.ActualizarCompania(conn, companyId, req.name, req.address, req.phone);
+
+            return Results.Ok(new { message = "Perfil actualizado." });
+        })
+        .RequireAuthorization();
+    }
+}
+
+public record CompanyUpdateRequest(string name, string address, string phone);
+
+#############################
+
+// ARCHIVO: modulos/login/Queries.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/login/Queries.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class LoginQueries
+{
+    public static Dictionary<string, object>? ObtenerUsuarioPorEmail(NpgsqlConnection conn, string email)
+    {
+        using var cmd = new NpgsqlCommand(
+            @"SELECT u.id, u.password_hash, u.role, u.is_active, u.company_id, 
+                     u.name as user_name, u.email as user_email,
+                     c.name as company_name, c.is_active as company_is_active, c.ruc as company_ruc
+              FROM users u
+              JOIN companies c ON c.id = u.company_id
+              WHERE u.email = @email;", conn);
+        cmd.Parameters.AddWithValue("email", email);
+
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read())
+        {
+            return new Dictionary<string, object>
+            {
+                { "id", reader.GetInt32(0) },
+                { "password_hash", reader.GetString(1) },
+                { "role", reader.GetString(2) },
+                { "is_active", reader.GetBoolean(3) },
+                { "company_id", reader.GetInt32(4) },
+                { "user_name", reader.IsDBNull(5) ? null! : reader.GetString(5) },
+                { "user_email", reader.IsDBNull(6) ? null! : reader.GetString(6) },
+                { "company_name", reader.IsDBNull(7) ? null! : reader.GetString(7) },
+                { "company_is_active", reader.GetBoolean(8) },
+                { "company_ruc", reader.IsDBNull(9) ? null! : reader.GetString(9) }
+            };
+        }
+        return null;
+    }
+
+    public static bool IsTokenBlacklisted(NpgsqlConnection conn, string token)
+    {
+        using var cmd = new NpgsqlCommand(
+            "SELECT COUNT(1) FROM refresh_token_blacklist WHERE token = @token;", conn);
+        cmd.Parameters.AddWithValue("token", token);
+        return (long)cmd.ExecuteScalar()! > 0;
+    }
+
+    public static void BlacklistToken(NpgsqlConnection conn, string token, DateTime expiresAt)
+    {
+        using var cmd = new NpgsqlCommand(
+            "INSERT INTO refresh_token_blacklist (token, expires_at) VALUES (@token, @expires_at);", conn);
+        cmd.Parameters.AddWithValue("token", token);
+        cmd.Parameters.AddWithValue("expires_at", expiresAt);
+        cmd.ExecuteNonQuery();
+    }
+}
+
+#############################
+
+// ARCHIVO: modulos/login/Routes.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/login/Routes.cs
+--------------------------------------------------
+
+using System.Security.Claims;
+
+public static class LoginRoutes
+{
+    public static void MapLoginRoutes(this WebApplication app)
+    {
+        // ─── POST /api/token/ ───
+        app.MapPost("/api/token/", (LoginRequest req, HttpResponse response, IConfiguration config) =>
+        {
+            using var conn = Db.GetConnection();
+
+            // 1. Obtener usuario + compañía
+            var usuario = LoginQueries.ObtenerUsuarioPorEmail(conn, req.email);
+            if (usuario == null)
+                return Results.Unauthorized();
+
+            // 2. Verificar estado usuario y compañía
+            if (!(bool)usuario["is_active"])
+                return Results.Json(new { detail = "Usuario inactivo." }, statusCode: 403);
+
+            if (!(bool)usuario["company_is_active"])
+                return Results.Json(new { detail = "Compañía desactivada." }, statusCode: 403);
+
+            // 3. Verificar contraseña
+            var hashedPw = (string)usuario["password_hash"];
+            if (!AuthUtils.VerifyPassword(req.password, hashedPw))
+                return Results.Unauthorized();
+
+            // 4. Generar Tokens
+            var userId = (int)usuario["id"];
+            var companyId = (int)usuario["company_id"];
+            var role = (string)usuario["role"];
+
+            var accessToken = AuthUtils.CreateAccessToken(userId, companyId, role);
+            var refreshToken = AuthUtils.CreateRefreshToken(userId, companyId, role);
+
+            // 5. Setear cookie httpOnly para el Refresh Token
+            var secure = bool.TryParse(config["COOKIE_SECURE"], out var cfgSecure) && cfgSecure;
+            response.Cookies.Append("refresh_token", refreshToken, new CookieOptions
+            {
+                HttpOnly = true,
+                Secure = secure,
+                SameSite = SameSiteMode.Lax,
+                MaxAge = TimeSpan.FromDays(7),
+                Path = "/"
+            });
+
+            // 6. Retornar Access Token + user completo
+            return Results.Ok(new
+            {
+                access = accessToken,
+                user_id = userId,
+                role = role,
+                user = new
+                {
+                    id = userId,
+                    name = usuario["user_name"],
+                    email = usuario["user_email"],
+                    role = role,
+                    company_id = companyId,
+                    company = new
+                    {
+                        id = companyId,
+                        name = usuario["company_name"],
+                        ruc = usuario["company_ruc"]
+                    }
+                }
+            });
+        })
+        .RequireRateLimiting("auth");
+
+        // ─── POST /api/token/refresh/ ───
+    app.MapPost("/api/token/refresh/", (HttpContext ctx, HttpResponse response, IConfiguration config) =>
+    {
+        var refreshToken = ctx.Request.Cookies["refresh_token"];
+        if (string.IsNullOrEmpty(refreshToken))
+            return Results.Unauthorized();
+
+        using var conn = Db.GetConnection();
+
+        // 1. Verificar blacklist
+        if (LoginQueries.IsTokenBlacklisted(conn, refreshToken))
+            return Results.Unauthorized();
+
+        // 2. Validar refresh token y extraer claims
+        var principal = AuthUtils.ValidateRefreshToken(refreshToken);
+        if (principal == null)
+            return Results.Unauthorized();
+
+        var userId    = int.Parse(principal.FindFirst("user_id")!.Value);
+        var companyId = int.Parse(principal.FindFirst("company_id")!.Value);
+        var role      = principal.FindFirst("role")!.Value;
+
+        // 3. Leer expiración directamente del JWT (evita el claim "exp" ambiguo)
+        var handler    = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler();
+        var jwtToken   = handler.ReadJwtToken(refreshToken);
+        var expiresAt  = jwtToken.ValidTo; // ya es DateTime UTC
+
+        // 4. Blacklist old refresh token
+        LoginQueries.BlacklistToken(conn, refreshToken, expiresAt);
+
+        // 5. Generar nuevos tokens
+        var newAccess  = AuthUtils.CreateAccessToken(userId, companyId, role);
+        var newRefresh = AuthUtils.CreateRefreshToken(userId, companyId, role);
+
+        // 6. Rotar cookie
+        var secure = bool.TryParse(config["COOKIE_SECURE"], out var cfgSecure) && cfgSecure;
+        response.Cookies.Append("refresh_token", newRefresh, new CookieOptions
+        {
+            HttpOnly = true,
+            Secure   = secure,
+            SameSite = SameSiteMode.Lax,
+            MaxAge   = TimeSpan.FromDays(7),
+            Path     = "/"
+        });
+
+        // 7. Retornar nuevo access + user
+        return Results.Ok(new
+        {
+            access = newAccess,
+            user   = new { id = userId, role, company_id = companyId }
+        });
+    })
+    .RequireRateLimiting("auth");
+    }
+}
+
+public record LoginRequest(string email, string password);
+
+#############################
+
+// ARCHIVO: modulos/logout/Routes.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/logout/Routes.cs
+--------------------------------------------------
+
+public static class LogoutRoutes
+{
+    public static void MapLogoutRoutes(this WebApplication app)
+    {
+        app.MapPost("/api/logout/", (HttpContext ctx, HttpResponse response) =>
+        {
+            // 1. Leer la cookie de refresh token
+            var refreshToken = ctx.Request.Cookies["refresh_token"];
+
+            if (!string.IsNullOrEmpty(refreshToken))
+            {
+                using var conn = Db.GetConnection();
+
+                // 2. Validar que sea un refresh token real para obtener su expiración
+                var principal = AuthUtils.ValidateRefreshToken(refreshToken);
+                if (principal != null)
+                {
+                    var handler = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler();
+                    var jwt = handler.ReadJwtToken(refreshToken);
+                    var expiresAt = jwt.ValidTo; // UTC
+
+                    // 3. Meterlo a la blacklist
+                    LoginQueries.BlacklistToken(conn, refreshToken, expiresAt);
+                }
+            }
+
+            // 4. Borrar la cookie del navegador
+            response.Cookies.Delete("refresh_token", new CookieOptions
+            {
+                Path = "/"
+            });
+
+            return Results.Ok(new { message = "Sesión cerrada correctamente." });
+        })
+        .RequireAuthorization(); // Requiere JWT válido
+    }
+}
+
+#############################
+
+// ARCHIVO: modulos/registro/Queries.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/registro/Queries.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class RegistroQueries
+{
+    public static Dictionary<string, int> InsertarEmpresaYUsuario(
+        NpgsqlConnection conn, NpgsqlTransaction tx,
+        string companyName, string ruc, string razonSocial,
+        string country, string plan, decimal taxRate,
+        string address, string phone,
+        string ownerName, string ownerEmail, string hashedPassword)
+    {
+        // 1. Insertar Empresa (completa según domain model)
+        const string sqlEmpresa = @"
+            INSERT INTO companies 
+                (name, ruc, razon_social_sri, country, plan, tax_rate, address, phone, is_active, onboarding_completed_at)
+            VALUES 
+                (@name, @ruc, @razon, @country, @plan, @taxRate, @address, @phone, TRUE, NULL)
+            RETURNING id;";
+
+        int companyId;
+        using (var cmd = new NpgsqlCommand(sqlEmpresa, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("name", companyName);
+            cmd.Parameters.AddWithValue("ruc", ruc);
+            cmd.Parameters.AddWithValue("razon", razonSocial);
+            cmd.Parameters.AddWithValue("country", country);
+            cmd.Parameters.AddWithValue("plan", plan);
+            cmd.Parameters.AddWithValue("taxRate", taxRate);
+            cmd.Parameters.AddWithValue("address", address);
+            cmd.Parameters.AddWithValue("phone", phone);
+            companyId = (int)cmd.ExecuteScalar()!;
+        }
+
+        // 2. Insertar Usuario Admin
+        const string sqlUsuario = @"
+            INSERT INTO users (company_id, name, email, password_hash, role, is_active)
+            VALUES (@cid, @name, @email, @pw, 'admin', TRUE)
+            RETURNING id;";
+
+        int userId;
+        using (var cmd = new NpgsqlCommand(sqlUsuario, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("cid", companyId);
+            cmd.Parameters.AddWithValue("name", ownerName);
+            cmd.Parameters.AddWithValue("email", ownerEmail);
+            cmd.Parameters.AddWithValue("pw", hashedPassword);
+            userId = (int)cmd.ExecuteScalar()!;
+        }
+
+        // 3. Seed Chart of Accounts (obligatorio para facturación/contabilidad)
+        SeedChartOfAccounts(conn, tx, companyId);
+
+        return new Dictionary<string, int>
+        {
+            { "company_id", companyId },
+            { "user_id", userId }
+        };
+    }
+
+    private static void SeedChartOfAccounts(NpgsqlConnection conn, NpgsqlTransaction tx, int companyId)
+    {
+        var cuentas = new[]
+        {
+            ("1.1.1", "Caja", "asset"),
+            ("1.1.2", "Cuentas por Cobrar", "asset"),
+            ("2.1.3", "IVA en Ventas por Pagar", "liability"),
+            ("4.1.1", "Ingresos por Ventas", "revenue"),
+            ("5.1.1", "Costo de Ventas", "expense")
+        };
+
+        const string sql = @"
+            INSERT INTO accounts (company_id, code, name, account_type)
+            VALUES (@cid, @code, @name, @type);";
+
+        foreach (var (code, name, type) in cuentas)
+        {
+            using var cmd = new NpgsqlCommand(sql, conn, tx);
+            cmd.Parameters.AddWithValue("cid", companyId);
+            cmd.Parameters.AddWithValue("code", code);
+            cmd.Parameters.AddWithValue("name", name);
+            cmd.Parameters.AddWithValue("type", type);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public static bool ExisteEmail(NpgsqlConnection conn, string email)
+    {
+        using var cmd = new NpgsqlCommand(
+            "SELECT COUNT(1) FROM users WHERE email = @email;", conn);
+        cmd.Parameters.AddWithValue("email", email);
+        return (long)cmd.ExecuteScalar()! > 0;
+    }
+}
+
+#############################
+
+// ARCHIVO: modulos/registro/Routes.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/registro/Routes.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class RegistroRoutes
+{
+    public static void MapRegistroRoutes(this WebApplication app)
+    {
+        app.MapPost("/api/auth/register/", async (RegistroRequest req) =>
+        {
+            using var conn = Db.GetConnection();
+
+            // 1. Verificar email duplicado
+            if (RegistroQueries.ExisteEmail(conn, req.owner_email))
+                return Results.BadRequest(new { detail = "El correo electrónico ya está registrado." });
+
+            // 2. Verificar en SRI (online — sin validación offline)
+            var validacionSri = await EcService.VerificarRuc(req.company_ruc);
+            
+            // Si el SRI está caído, permitimos registro igual (soft-fail) pero logueamos
+            // Si respondió y el RUC es inválido, bloqueamos
+             if (!(bool)validacionSri["valido"]!)
+            {
+                var errorMsg = validacionSri.TryGetValue("error", out var err) ? err?.ToString() : "Validación SRI fallida.";
+                return Results.BadRequest(new { detail = errorMsg });
+            }
+            
+            var razonSocial = validacionSri.ContainsKey("razon_social") 
+                ? validacionSri["razon_social"].ToString() 
+                : req.company_name;
+
+            // 3. Hashear contraseña
+            var hashedPw = AuthUtils.HashPassword(req.owner_password);
+
+            // 4. Transacción: Empresa + Usuario + Cuentas contables
+            using var tx = conn.BeginTransaction();
+            try
+            {
+                var resultado = RegistroQueries.InsertarEmpresaYUsuario(
+                    conn, tx,
+                    companyName: req.company_name,
+                    ruc: req.company_ruc,
+                    razonSocial: razonSocial!,
+                    country: "EC",           // Default Ecuador
+                    plan: "free",           // Default plan
+                    taxRate: 15.00m,        // IVA default Ecuador
+                    address: "",
+                    phone: "",
+                    ownerName: req.owner_name,
+                    ownerEmail: req.owner_email,
+                    hashedPassword: hashedPw
+                );
+
+                tx.Commit();
+
+                return Results.Ok(new
+                {
+                    user_id = resultado["user_id"],
+                    company_id = resultado["company_id"],
+                    message = "Registro exitoso."
+                });
+            }
+            catch (PostgresException pgEx) when (pgEx.SqlState == "23505") // unique_violation
+            {
+                tx.Rollback();
+                return Results.BadRequest(new { detail = "El RUC o email ya están registrados." });
+            }
+            catch (Exception ex)
+            {
+                tx.Rollback();
+                Console.WriteLine("======== ERROR REGISTRO ========");
+                Console.WriteLine(ex.ToString());
+                Console.WriteLine("================================");
+                return Results.Problem($"Error: {ex.Message}");
+            }
+        })
+        .RequireRateLimiting("auth"); // <-- Throttle 10 req/min
+    }
+}
+
+public record RegistroRequest(
+    string company_name,
+    string company_ruc,
+    string owner_name,
+    string owner_email,
+    string owner_password);
+
+#############################
+
+// ARCHIVO: modulos/team/Queries.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/team/Queries.cs
+--------------------------------------------------
+
+using Npgsql;
+
+public static class TeamQueries
+{
+    // ─── Listar miembros de la compañía ───
+    public static List<Dictionary<string, object>> ListarMiembros(NpgsqlConnection conn, int companyId)
+    {
+        var resultados = new List<Dictionary<string, object>>();
+        using var cmd = new NpgsqlCommand(
+            @"SELECT id, name, email, role, is_active, created_at
+              FROM users WHERE company_id = @cid ORDER BY id;", conn);
+        cmd.Parameters.AddWithValue("cid", companyId);
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            resultados.Add(new Dictionary<string, object>
+            {
+                { "id", reader.GetInt32(0) },
+                { "name", reader.IsDBNull(1) ? null! : reader.GetString(1) },
+                { "email", reader.GetString(2) },
+                { "role", reader.GetString(3) },
+                { "is_active", reader.GetBoolean(4) },
+                { "created_at", reader.GetDateTime(5) }
+            });
+        }
+        return resultados;
+    }
+
+    // ─── Insertar invitación ───
+    public static void InsertarInvitacion(
+        NpgsqlConnection conn, NpgsqlTransaction tx,
+        int companyId, string name, string email, string role, string token, DateTime expiresAt)
+    {
+        const string sql = @"
+            INSERT INTO invitations (company_id, email, name, role, token, expires_at)
+            VALUES (@cid, @email, @name, @role, @token, @expires);";
+
+        using var cmd = new NpgsqlCommand(sql, conn, tx);
+        cmd.Parameters.AddWithValue("cid", companyId);
+        cmd.Parameters.AddWithValue("email", email);
+        cmd.Parameters.AddWithValue("name", name);
+        cmd.Parameters.AddWithValue("role", role);
+        cmd.Parameters.AddWithValue("token", token);
+        cmd.Parameters.AddWithValue("expires", expiresAt);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ─── Buscar invitación por token ───
+    public static Dictionary<string, object>? ObtenerInvitacionPorToken(NpgsqlConnection conn, string token)
+    {
+        using var cmd = new NpgsqlCommand(
+            @"SELECT id, company_id, email, name, role, expires_at, used_at
+              FROM invitations WHERE token = @token LIMIT 1;", conn);
+        cmd.Parameters.AddWithValue("token", token);
+
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read())
+        {
+            return new Dictionary<string, object>
+            {
+                { "id", reader.GetInt32(0) },
+                { "company_id", reader.GetInt32(1) },
+                { "email", reader.GetString(2) },
+                { "name", reader.IsDBNull(3) ? null! : reader.GetString(3) },
+                { "role", reader.GetString(4) },
+                { "expires_at", reader.GetDateTime(5) },
+                { "used_at", reader.IsDBNull(6) ? null! : reader.GetDateTime(6) }
+            };
+        }
+        return null;
+    }
+
+    // ─── Marcar invitación como usada ───
+    public static void MarcarInvitacionUsada(NpgsqlConnection conn, NpgsqlTransaction tx, int invitationId)
+    {
+        using var cmd = new NpgsqlCommand(
+            "UPDATE invitations SET used_at = NOW() WHERE id = @id;", conn, tx);
+        cmd.Parameters.AddWithValue("id", invitationId);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ─── Desactivar usuario (soft delete) ───
+    public static bool DesactivarUsuario(NpgsqlConnection conn, int userId, int companyId)
+    {
+        using var cmd = new NpgsqlCommand(
+            @"UPDATE users SET is_active = FALSE
+              WHERE id = @id AND company_id = @cid
+              RETURNING id;", conn);
+        cmd.Parameters.AddWithValue("id", userId);
+        cmd.Parameters.AddWithValue("cid", companyId);
+        return cmd.ExecuteScalar() != null;
+    }
+
+    // ─── Reactivar usuario ───
+    public static bool ReactivarUsuario(NpgsqlConnection conn, int userId, int companyId)
+    {
+        using var cmd = new NpgsqlCommand(
+            @"UPDATE users SET is_active = TRUE
+              WHERE id = @id AND company_id = @cid
+              RETURNING id;", conn);
+        cmd.Parameters.AddWithValue("id", userId);
+        cmd.Parameters.AddWithValue("cid", companyId);
+        return cmd.ExecuteScalar() != null;
+    }
+
+    // ─── Verificar si email ya existe en la compañía ───
+    public static bool ExisteEmailEnCompania(NpgsqlConnection conn, string email, int companyId)
+    {
+        using var cmd = new NpgsqlCommand(
+            "SELECT COUNT(1) FROM users WHERE email = @email AND company_id = @cid;", conn);
+        cmd.Parameters.AddWithValue("email", email);
+        cmd.Parameters.AddWithValue("cid", companyId);
+        return (long)cmd.ExecuteScalar()! > 0;
+    }
+}
+
+#############################
+
+// ARCHIVO: modulos/team/Routes.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/team/Routes.cs
+--------------------------------------------------
+
+using Npgsql;
+public static class TeamRoutes
+{
+    public static void MapTeamRoutes(this WebApplication app)
+    {
+        // ─── GET /api/team/ ───
+        app.MapGet("/api/team/", (HttpContext ctx) =>
+        {
+            var (_, companyId, role) = TenantIsolation.GetCurrentUser(ctx);
+            TenantIsolation.RequireAdmin(role);
+
+            using var conn = Db.GetConnection();
+            var members = TeamQueries.ListarMiembros(conn, companyId);
+            return Results.Ok(members);
+        })
+        .RequireAuthorization();
+
+        // ─── POST /api/team/invite/ ───
+        app.MapPost("/api/team/invite/", (InviteRequest req, HttpContext ctx) =>
+        {
+            var (userId, companyId, role) = TenantIsolation.GetCurrentUser(ctx);
+            TenantIsolation.RequireAdmin(role);
+
+            using var conn = Db.GetConnection();
+
+            // Validar que el email no esté ya en la compañía
+            if (TeamQueries.ExisteEmailEnCompania(conn, req.email, companyId))
+                return Results.BadRequest(new { detail = "El email ya pertenece a un miembro del equipo." });
+
+            // Generar token de invitación (GUID simple, suficiente para MVP)
+            var token = Guid.NewGuid().ToString("N");
+            var expiresAt = DateTime.UtcNow.AddDays(7);
+
+            using var tx = conn.BeginTransaction();
+            try
+            {
+                TeamQueries.InsertarInvitacion(conn, tx, companyId, req.name, req.email, req.role, token, expiresAt);
+                tx.Commit();
+
+                // En desarrollo, logueamos el link a consola (no hay SMTP aún)
+                var inviteLink = $"/auth/accept-invite?token={token}";
+                Console.WriteLine($"[INVITACIÓN] Enviar a {req.email}: {inviteLink}");
+
+                // Audit
+                AuditQueries.LogAction(conn, companyId, userId,
+                    action: "team.invited",
+                    objectType: "Invitation",
+                    detailJson: $"{{\"email\":\"{req.email}\",\"role\":\"{req.role}\"}}");
+
+                return Results.Ok(new { message = "Invitación enviada.", token = token });
+            }
+            catch (Exception ex)
+            {
+                tx.Rollback();
+                Console.WriteLine($"[ERROR INVITACIÓN] {ex}");
+                return Results.Problem("Error al enviar la invitación.");
+            }
+        })
+        .RequireAuthorization()
+        .RequireRateLimiting("auth");
+
+        // ─── DELETE /api/team/{user_id}/ ───
+        app.MapDelete("/api/team/{user_id:int}/", (int user_id, HttpContext ctx) =>
+        {
+            var (adminUserId, companyId, role) = TenantIsolation.GetCurrentUser(ctx);
+            TenantIsolation.RequireAdmin(role);
+
+            // No puede desactivarse a sí mismo
+            if (adminUserId == user_id)
+                return Results.BadRequest(new { detail = "No puedes desactivar tu propia cuenta." });
+
+            using var conn = Db.GetConnection();
+
+            if (!TeamQueries.DesactivarUsuario(conn, user_id, companyId))
+                return Results.NotFound(new { detail = "Miembro no encontrado." });
+
+            AuditQueries.LogAction(conn, companyId, adminUserId,
+                action: "team.deactivated",
+                objectType: "User",
+                objectId: user_id);
+
+            return Results.Ok(new { message = "Miembro desactivado." });
+        })
+        .RequireAuthorization();
+
+        // ─── POST /api/team/{user_id}/reactivate/ ───
+        app.MapPost("/api/team/{user_id:int}/reactivate/", (int user_id, HttpContext ctx) =>
+        {
+            var (adminUserId, companyId, role) = TenantIsolation.GetCurrentUser(ctx);
+            TenantIsolation.RequireAdmin(role);
+
+            using var conn = Db.GetConnection();
+
+            if (!TeamQueries.ReactivarUsuario(conn, user_id, companyId))
+                return Results.NotFound(new { detail = "Miembro no encontrado." });
+
+            // Generar nueva invitación para que establezca contraseña
+            var token = Guid.NewGuid().ToString("N");
+            var expiresAt = DateTime.UtcNow.AddDays(7);
+
+            // Obtener email del usuario reactivado
+            string? email = null;
+            using (var cmd = new NpgsqlCommand("SELECT email FROM users WHERE id = @id;", conn))
+            {
+                cmd.Parameters.AddWithValue("id", user_id);
+                email = (string?)cmd.ExecuteScalar();
+            }
+
+            if (email != null)
+            {
+                using var tx = conn.BeginTransaction();
+                // Insertar invitación de reactivación
+                TeamQueries.InsertarInvitacion(conn, tx, companyId, "", email, "staff", token, expiresAt);
+                tx.Commit();
+
+                Console.WriteLine($"[REACTIVACIÓN] Enviar a {email}: /auth/accept-invite?token={token}");
+            }
+
+            AuditQueries.LogAction(conn, companyId, adminUserId,
+                action: "team.reactivated",
+                objectType: "User",
+                objectId: user_id);
+
+            return Results.Ok(new { message = "Miembro reactivado. Se envió nueva invitación para establecer contraseña." });
+        })
+        .RequireAuthorization();
+    }
+}
+
+public record InviteRequest(string name, string email, string role);
+
+#############################
+
+// ARCHIVO: modulos/validacion-empresa/ECRoutes.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/modulos/validacion-empresa/ECRoutes.cs
+--------------------------------------------------
+
+using System.Text.Json.Nodes;
+using System.Threading.RateLimiting;
+
+public static class EcService
+{
+    // HttpClient reutilizable (evita agotamiento de sockets/puertos)
+    private static readonly HttpClient SriClient = new HttpClient(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(5)
+    };
+
+    public static void MapValidacionEcRoutes(this WebApplication app)
+    {
+        app.MapGet("/api/auth/validate-ruc", async (string value, string country = "EC") =>
+        {
+            // Solo Ecuador soportado
+            if (!string.Equals(country, "EC", StringComparison.OrdinalIgnoreCase))
+            {
+                return Results.Ok(new
+                {
+                    valid = false,
+                    error = "País no soportado para validación online."
+                });
+            }
+
+            var resultado = await VerificarRuc(value);
+
+            // SRI caído o inaccesible
+            if (resultado.TryGetValue("sri_caido", out var sriCaido) &&
+                sriCaido is bool sriUnavailable &&
+                sriUnavailable)
+            {
+                return Results.Ok(new
+                {
+                    valid = false,
+                    error = resultado["error"],
+                    sri_unavailable = true
+                });
+            }
+
+            // RUC inválido
+            if (resultado.TryGetValue("valido", out var valido) &&
+                valido is bool isValid &&
+                !isValid)
+            {
+                return Results.Ok(new
+                {
+                    valid = false,
+                    error = resultado["error"]
+                });
+            }
+
+            // RUC válido
+            return Results.Ok(new
+            {
+                valid = true,
+                razon_social = resultado["razon_social"]
+            });
+        })
+        .RequireRateLimiting("validate_ruc");
+    }
+
+    internal static async Task<Dictionary<string, object>> VerificarRuc(string ruc)
+    {
+        if (string.IsNullOrWhiteSpace(ruc))
+        {
+            return new Dictionary<string, object>
+            {
+                { "valido", false },
+                { "sri_caido", false },
+                { "error", "RUC vacío" }
+            };
+        }
+
+        var url =
+            $"https://srienlinea.sri.gob.ec/sri-catastro-sujeto-servicio-internet/rest/ConsolidadoContribuyente/obtenerPorNumerosRuc?&ruc={Uri.EscapeDataString(ruc)}";
+
+        try
+        {
+            using var response = await SriClient.GetAsync(url);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "valido", false },
+                    { "sri_caido", true },
+                    { "error", $"SRI no responde ({(int)response.StatusCode})" }
+                };
+            }
+
+            var content = await response.Content.ReadAsStringAsync();
+
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                return new Dictionary<string, object>
+                {
+                    { "valido", false },
+                    { "sri_caido", true },
+                    { "error", "Respuesta vacía del SRI" }
+                };
+            }
+
+            var jsonArray = JsonNode.Parse(content)?.AsArray();
+
+            if (jsonArray is not null && jsonArray.Count > 0)
+            {
+                var contribuyente = jsonArray[0];
+
+                var estado = contribuyente?["estadoContribuyenteRuc"]
+                    ?.ToString()
+                    .Trim()
+                    .ToUpperInvariant() ?? string.Empty;
+
+                var razonSocial = contribuyente?["razonSocial"]
+                    ?.ToString()
+                    .Trim() ?? string.Empty;
+
+                if (estado == "ACTIVO")
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "valido", true },
+                        { "sri_caido", false },
+                        { "razon_social", razonSocial }
+                    };
+                }
+
+                return new Dictionary<string, object>
+                {
+                    { "valido", false },
+                    { "sri_caido", false },
+                    { "error", $"RUC en estado: {estado}" }
+                };
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "valido", false },
+                { "sri_caido", false },
+                { "error", "RUC no encontrado" }
+            };
+        }
+        catch (TaskCanceledException)
+        {
+            return new Dictionary<string, object>
+            {
+                { "valido", false },
+                { "sri_caido", true },
+                { "error", "Timeout de conexión con el SRI" }
+            };
+        }
+        catch (HttpRequestException)
+        {
+            return new Dictionary<string, object>
+            {
+                { "valido", false },
+                { "sri_caido", true },
+                { "error", "Error de conexión con el SRI" }
+            };
+        }
+        catch (Exception ex)
+        {
+            return new Dictionary<string, object>
+            {
+                { "valido", false },
+                { "sri_caido", true },
+                { "error", $"Error interno: {ex.Message}" }
+            };
+        }
+    }
+}
+
+#############################
+
+// ARCHIVO: utils/AuthUtils.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/utils/AuthUtils.cs
+--------------------------------------------------
+
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using System.Text;
+using Microsoft.IdentityModel.Tokens;
+
+public static class AuthUtils
+{
+    private static readonly string SecretKey =
+        Environment.GetEnvironmentVariable("JWT_SECRET_KEY")
+        ?? throw new InvalidOperationException(
+            "Variable JWT_SECRET_KEY no configurada"
+        );
+
+    private static readonly SymmetricSecurityKey Key =
+        new SymmetricSecurityKey(Encoding.UTF8.GetBytes(SecretKey));
+
+    // ─────────────────────────────────────────────
+    // Password Hashing
+    // ─────────────────────────────────────────────
+
+    public static string HashPassword(string plainPassword)
+    {
+        return BCrypt.Net.BCrypt.HashPassword(plainPassword);
+    }
+
+    public static bool VerifyPassword(
+        string plainPassword,
+        string hashedPassword
+    )
+    {
+        return BCrypt.Net.BCrypt.Verify(
+            plainPassword,
+            hashedPassword
+        );
+    }
+
+    // ─────────────────────────────────────────────
+    // Access Token
+    // ─────────────────────────────────────────────
+
+    public static string CreateAccessToken(
+        int userId,
+        int companyId,
+        string role
+    )
+    {
+        var claims = new List<Claim>
+        {
+            new Claim("user_id", userId.ToString()),
+            new Claim("company_id", companyId.ToString()),
+            new Claim("role", role),
+            new Claim("type", "access")
+        };
+
+        var credentials = new SigningCredentials(
+            Key,
+            SecurityAlgorithms.HmacSha256
+        );
+
+        var token = new JwtSecurityToken(
+            claims: claims,
+            expires: DateTime.UtcNow.AddMinutes(15),
+            signingCredentials: credentials
+        );
+
+        return new JwtSecurityTokenHandler()
+            .WriteToken(token);
+    }
+
+    // ─────────────────────────────────────────────
+    // Refresh Token
+    // ─────────────────────────────────────────────
+
+    public static string CreateRefreshToken(
+        int userId,
+        int companyId,
+        string role
+    )
+    {
+        var claims = new List<Claim>
+        {
+            new Claim("user_id", userId.ToString()),
+            new Claim("company_id", companyId.ToString()),
+            new Claim("role", role),
+            new Claim("type", "refresh")
+        };
+
+        var credentials = new SigningCredentials(
+            Key,
+            SecurityAlgorithms.HmacSha256
+        );
+
+        var token = new JwtSecurityToken(
+            claims: claims,
+            expires: DateTime.UtcNow.AddDays(7),
+            signingCredentials: credentials
+        );
+
+        return new JwtSecurityTokenHandler()
+            .WriteToken(token);
+    }
+
+    // ─────────────────────────────────────────────
+    // Validar Refresh Token
+    // ─────────────────────────────────────────────
+
+    public static ClaimsPrincipal? ValidateRefreshToken(string token)
+    {
+        var tokenHandler = new JwtSecurityTokenHandler();
+
+        tokenHandler.InboundClaimTypeMap.Clear();
+
+        var validationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = false,
+            ValidateAudience = false,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = Key,
+            ClockSkew = TimeSpan.Zero
+        };
+
+        try
+        {
+            var principal = tokenHandler.ValidateToken(
+                token,
+                validationParameters,
+                out var validatedToken
+            );
+
+            // Validar algoritmo
+            if (validatedToken is not JwtSecurityToken jwtToken)
+                return null;
+
+            if (!jwtToken.Header.Alg.Equals(
+                    SecurityAlgorithms.HmacSha256,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            // Verificar que sea refresh token
+            var typeClaim = principal.FindFirst("type")?.Value;
+
+            if (typeClaim != "refresh")
+                return null;
+
+            return principal;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // Validar Access Token
+    // ─────────────────────────────────────────────
+
+    public static ClaimsPrincipal? ValidateAccessToken(string token)
+    {
+        var tokenHandler = new JwtSecurityTokenHandler();
+
+        tokenHandler.InboundClaimTypeMap.Clear();
+
+        var validationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = false,
+            ValidateAudience = false,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = Key,
+            ClockSkew = TimeSpan.Zero
+        };
+
+        try
+        {
+            var principal = tokenHandler.ValidateToken(
+                token,
+                validationParameters,
+                out var validatedToken
+            );
+
+            if (validatedToken is not JwtSecurityToken jwtToken)
+                return null;
+
+            if (!jwtToken.Header.Alg.Equals(
+                    SecurityAlgorithms.HmacSha256,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var typeClaim = principal.FindFirst("type")?.Value;
+
+            if (typeClaim != "access")
+                return null;
+
+            return principal;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
+
+#############################
+
+// ARCHIVO: utils/TenantIsolation.cs
+// RUTA COMPLETA: /Users/edi/Documents/Trabajo/backend ec/backend/utils/TenantIsolation.cs
+--------------------------------------------------
+
+using System.Security.Claims;
+using Npgsql;
+
+public static class TenantIsolation
+{
+    // ─────────────────────────────────────────────
+    // Extraer usuario autenticado del HttpContext
+    // ─────────────────────────────────────────────
+    public static (int userId, int companyId, string role) GetCurrentUser(HttpContext ctx)
+    {
+        var identity = ctx.User.Identity as ClaimsIdentity;
+        if (identity == null || !identity.IsAuthenticated)
+            throw new InvalidOperationException("Usuario no autenticado.");
+
+        var userId = int.Parse(identity.FindFirst("user_id")!.Value);
+        var companyId = int.Parse(identity.FindFirst("company_id")!.Value);
+        var role = identity.FindFirst("role")!.Value;
+
+        return (userId, companyId, role);
+    }
+
+    // ─────────────────────────────────────────────
+    // Verificar que un recurso exista y pertenezca
+    // a la compañía del usuario. Devuelve TRUE si
+    // el recurso existe y es del tenant correcto.
+    // ─────────────────────────────────────────────
+    public static bool ResourceBelongsToCompany(
+        NpgsqlConnection conn,
+        string tableName,
+        int resourceId,
+        int companyId)
+    {
+        // NOTA: tableName debe venir hardcodeado en el código,
+        // nunca desde el usuario, para evitar SQL injection.
+        var sql = $"SELECT 1 FROM {tableName} WHERE id = @id AND company_id = @cid LIMIT 1;";
+        using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("id", resourceId);
+        cmd.Parameters.AddWithValue("cid", companyId);
+        return cmd.ExecuteScalar() != null;
+    }
+
+    // ─────────────────────────────────────────────
+    // Verificar rol admin. Úsalo antes de endpoints
+    // que solo el admin puede usar.
+    // ─────────────────────────────────────────────
+    public static void RequireAdmin(string role)
+    {
+        if (role != "admin")
+            throw new UnauthorizedAccessException("Se requiere rol de administrador.");
+    }
+}
