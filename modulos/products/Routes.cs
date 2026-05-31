@@ -165,7 +165,7 @@ public static class ProductRoutes
             using var conn = Db.GetConnection();
             using var tx = conn.BeginTransaction();
 
-            int imported = 0, skipped = 0, errors = 0;
+            int imported = 0, skipped = 0;
             try
             {
                 foreach (var row in validRows)

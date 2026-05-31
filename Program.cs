@@ -94,6 +94,26 @@ builder.Services.AddRateLimiter(options =>
         opt.QueueLimit = 0;
     });
 
+        // ─── NUEVO: Política "anon" ───
+    // 60 peticiones/minuto para endpoints públicos sin JWT
+    options.AddFixedWindowLimiter("anon", opt =>
+    {
+        opt.PermitLimit = 60;
+        opt.Window = TimeSpan.FromMinutes(1);
+        opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        opt.QueueLimit = 0;
+    });
+
+    // ─── NUEVO: Política "user" ───
+    // 1000 peticiones/hora para endpoints autenticados
+    options.AddFixedWindowLimiter("user", opt =>
+    {
+        opt.PermitLimit = 1000;
+        opt.Window = TimeSpan.FromHours(1);
+        opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        opt.QueueLimit = 0;
+    });
+
     // Manejador para cuando se rechaza una solicitud por exceder el límite
     options.OnRejected = (ctx, ct) =>
     {
