@@ -161,10 +161,15 @@ app.MapLoginRoutes();         // Rutas para autenticación / login
 
 
 // ─── FASE 1: Nuevos módulos ───
-app.MapLogoutRoutes();        // ← nuevo
-app.MapCompanyRoutes();       // ← nuevo
-app.MapTeamRoutes();          // ← nuevo
-app.MapAcceptInviteRoutes();  // ← nuevo
+app.MapLogoutRoutes();        
+app.MapCompanyRoutes();       
+app.MapTeamRoutes();         
+app.MapAcceptInviteRoutes(); 
+
+//FASE 2 
+app.MapClientRoutes(); 
+app.MapWarehouseRoutes();
+app.MapProductRoutes();
 
 // ─── Iniciar la aplicación ───────────────────────────────────────────────────
 app.Run();
