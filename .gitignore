@@ -11,6 +11,8 @@
 *.user
 *.userosscache
 *.sln.docstates
+*.py
+*.txt
 
 # Resultados de pruebas
 [Tt]est[Rr]esult*/
